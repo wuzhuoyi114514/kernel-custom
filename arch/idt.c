@@ -1,3 +1,5 @@
+#include <stdint.h>
+
 #define PIC1_COMMAND 0x20
 #define PIC1_DATA    0x21
 #define PIC2_COMMAND 0xA0
@@ -60,8 +62,10 @@ void idt_set_gate(unsigned char num, unsigned int base, unsigned short sel, unsi
 
 // 声明外部的汇编键盘中断包装函数（需要在 boot.s 中实现）
 extern void keyboard_handler_asm(void);
+extern void mouse_handler_asm(void);
 extern void syscall_handler_asm(void);
 extern void page_fault_handler_asm(void);
+extern void timer_handler_asm(void);
 extern void isr_0(void);
 extern void isr_7(void);
 extern void isr_8(void);
@@ -71,6 +75,14 @@ extern void isr_12(void);
 extern void isr_13(void);
 
 // ==================== 5. 初始化函数 ====================
+static void pit_init(void)
+{
+    uint32_t divisor = 1193180 / 100; // 100 Hz
+    outb(0x43, 0x36);                // channel 0, lo/hi, rate generator
+    outb(0x40, divisor & 0xFF);
+    outb(0x40, (divisor >> 8) & 0xFF);
+}
+
 void idt_init() {
     // 先用辅助函数把 256 个中断全部初始化为安全的 Present=0 状态
     for (int i = 0; i < 256; i++) {
@@ -80,9 +92,16 @@ void idt_init() {
     // 重新映射可编程中断控制器 (PIC)
     pic_remap();
 
+    // 注册 PIT 时钟中断 (IRQ 0 → 向量 0x20)
+    idt_set_gate(0x20, (unsigned int)timer_handler_asm, 0x08, 0x8E);
+    pit_init();
+
     // 注册键盘中断到 0x21 号向量 (IRQ 1)
     // 0x8E = 10001110b -> Present=1, DPL=0, 32位中断门
     idt_set_gate(0x21, (unsigned int)keyboard_handler_asm, 0x08, 0x8E);
+
+    // 鼠标中断 IRQ12 -> 向量 0x2C
+    idt_set_gate(0x2C, (unsigned int)mouse_handler_asm, 0x08, 0x8E);
 
         // ==================== 【核心新增】 ====================
     // 注册系统调用到 0x80 号向量
@@ -106,7 +125,10 @@ void idt_init() {
 
     __asm__ __volatile__("lidt %0" : : "m"(idt_ptr));
 
-    // 单独允许主 PIC 响应键盘中断 (IRQ 1)
-    // 11111101b = 0xFD (仅清零第 1 位，即开放 IRQ 1)
-    outb(PIC1_DATA, 0xFD); 
+    // 允许主 PIC 响应时钟 (IRQ 0)、键盘 (IRQ 1) 和级联 (IRQ 2)
+    // 11111000b = 0xF8 (清零第 0/1/2 位)
+    outb(PIC1_DATA, 0xF8);
+    // 允许从 PIC 响应鼠标 (IRQ 12 = 从片 IRQ 4)
+    // 11101111b = 0xEF (清零第 4 位)
+    outb(PIC2_DATA, 0xEF);
 }

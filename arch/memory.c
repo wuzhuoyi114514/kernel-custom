@@ -3,9 +3,6 @@
 #include "../include/vga.h"
 
 #define PAGE_SIZE              4096u
-#define PAGE_PRESENT           0x001u
-#define PAGE_WRITE             0x002u
-#define PAGE_USER              0x004u
 
 #define MAX_PHYS_MEM_BYTES     (512u * 1024u * 1024u)
 #define MAX_FRAMES             (MAX_PHYS_MEM_BYTES / PAGE_SIZE)
@@ -40,6 +37,9 @@ static uint32_t g_frame_bitmap[FRAME_BITMAP_BYTES / 4u];
 static uint32_t g_page_directory[1024] __attribute__((aligned(PAGE_SIZE)));
 static uint32_t g_page_tables[IDENTITY_TABLES][1024] __attribute__((aligned(PAGE_SIZE)));
 static bool g_paging_ready = false;
+
+#define USER_SPACE_PDE   (USER_PROGRAM_BASE >> 22)
+#define USER_SPACE_LIMIT USER_STACK_TOP
 
 static uint32_t align_up_u32(uint32_t value, uint32_t align) {
     return (value + align - 1u) & ~(align - 1u);
@@ -182,9 +182,13 @@ static void identity_map_range(uint32_t start_phys, uint32_t size, uint32_t flag
     }
 }
 
-static void enable_paging(void) {
-    uint32_t pd_phys = (uint32_t)&g_page_directory[0];
+static void load_page_directory(uint32_t *pd) {
+    uint32_t pd_phys = (uint32_t)pd;
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(pd_phys));
+}
+
+static void enable_paging(void) {
+    load_page_directory(&g_page_directory[0]);
 
     uint32_t cr0;
     __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
@@ -229,6 +233,7 @@ void page_fault_handler(struct page_fault_frame *frame) {
         dbg_msg("mm", "user page fault, returning to kernel");
         extern uint32_t g_user_kernel_esp;
         extern void run_shell(void);
+        paging_switch_directory(kernel_pd);
         __asm__ __volatile__(
             "mov $0x10, %%ax  \n"
             "mov %%ax, %%ds   \n"
@@ -375,8 +380,7 @@ void memory_init(uint32_t mb_magic, uint32_t mb_info_addr) {
     if ((uint32_t)&kernel_end > 0x00100000u) {
         reserve_range(0x00100000u, (uint32_t)&kernel_end - 0x00100000u);
     }
-    reserve_range(USER_PROGRAM_BASE, USER_PROGRAM_MAX_SIZE);
-    reserve_range(USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_SIZE);
+    reserve_range(USER_PROGRAM_BASE, USER_SPACE_LIMIT - USER_PROGRAM_BASE);
 
     uint32_t identity_bytes = g_total_memory_bytes;
     if (identity_bytes > IDENTITY_MAP_BYTES) {
@@ -426,6 +430,69 @@ void paging_mark_user_range(uint32_t phys_addr, size_t size) {
     for (uint32_t addr = start; addr < end; addr += PAGE_SIZE) {
         identity_map_page(addr, PAGE_WRITE | PAGE_USER);
     }
+}
+
+uint32_t *paging_create_user_directory(void) {
+    uint32_t pd_phys = pmm_alloc_frame();
+    uint32_t pt_phys;
+    uint32_t *pd;
+    uint32_t *pt;
+
+    if (pd_phys == 0) {
+        dbg_msg("mm", "user pd alloc failed");
+        return 0;
+    }
+
+    pt_phys = pmm_alloc_frame();
+    if (pt_phys == 0) {
+        pmm_free_frame(pd_phys);
+        dbg_msg("mm", "user pt alloc failed");
+        return 0;
+    }
+
+    pd = (uint32_t *)pd_phys;
+    pt = (uint32_t *)pt_phys;
+    memcpy(pd, kernel_pd, PAGE_SIZE);
+    memset(pt, 0, PAGE_SIZE);
+    pd[USER_SPACE_PDE] = pt_phys | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
+    return pd;
+}
+
+void paging_destroy_user_directory(uint32_t *pd) {
+    if (pd == 0 || pd == kernel_pd) {
+        return;
+    }
+
+    if (pd[USER_SPACE_PDE] & PAGE_PRESENT) {
+        uint32_t *pt = (uint32_t *)(pd[USER_SPACE_PDE] & 0xFFFFF000u);
+        for (uint32_t i = 0; i < 1024; i++) {
+            if (pt[i] & PAGE_PRESENT) {
+                pmm_free_frame(pt[i] & 0xFFFFF000u);
+            }
+        }
+        pmm_free_frame((uint32_t)pt);
+    }
+
+    pmm_free_frame((uint32_t)pd);
+}
+
+void paging_switch_directory(uint32_t *pd) {
+    if (pd == 0) {
+        pd = kernel_pd;
+    }
+    load_page_directory(pd);
+}
+
+bool paging_map_user_page(uint32_t *pd, uint32_t vaddr, uint32_t paddr) {
+    if (pd == 0) {
+        return false;
+    }
+    if (vaddr < USER_PROGRAM_BASE || vaddr >= USER_SPACE_LIMIT) {
+        return false;
+    }
+
+    page_map(pd, vaddr, paddr, PAGE_WRITE | PAGE_USER);
+    return page_get_phys(pd, vaddr) == (paddr & 0xFFFFF000u);
 }
 
 void *kmalloc(size_t size) {

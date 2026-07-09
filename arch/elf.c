@@ -8,6 +8,8 @@
 #include "memory.h"
 #include "shell_api.h"
 
+#define PAGE_SIZE 4096u
+
 static bool validate_segment(uint32_t vaddr, uint32_t memsz) {
     if (memsz == 0) {
         return true;
@@ -32,8 +34,66 @@ static bool validate_segment(uint32_t vaddr, uint32_t memsz) {
 
 #include "vfs.h"
 
-bool load_elf_program_from_vfs(vfs_node_t *node, uint32_t *entry_point_out) {
-    if (entry_point_out == 0 || node == 0) {
+static bool map_segment_pages(uint32_t *page_directory, uint32_t vaddr, uint32_t memsz) {
+    uint32_t start = vaddr & 0xFFFFF000u;
+    uint32_t end = (vaddr + memsz + 0xFFFu) & ~0xFFFu;
+    dbg_kv("msp", "start", start);
+    dbg_kv("msp", "end", end);
+
+    for (uint32_t addr = start; addr < end; addr += PAGE_SIZE) {
+        dbg_kv("msp", "addr", addr);
+        uint32_t existing = page_get_phys(page_directory, addr);
+        dbg_kv("msp", "existing", existing);
+        if (existing != 0) {
+            dbg_kv("elf", "skip_page", addr);
+            dbg_kv("elf", "existing_phys", existing);
+            continue;
+        }
+
+        uint32_t phys = pmm_alloc_frame();
+        if (phys == 0) {
+            dbg_msg("elf", "segment page alloc failed");
+            return false;
+        }
+        if (!paging_map_user_page(page_directory, addr, phys)) {
+            pmm_free_frame(phys);
+            dbg_msg("elf", "segment map failed");
+            return false;
+        }
+        memset((void *)phys, 0, PAGE_SIZE);
+    }
+
+    return true;
+}
+
+static bool copy_segment_data(uint32_t *page_directory, uint32_t vaddr, const uint8_t *src, uint32_t size) {
+    uint32_t remaining = size;
+    uint32_t dst = vaddr;
+
+    while (remaining > 0) {
+        uint32_t phys = page_get_phys(page_directory, dst);
+        uint32_t page_off = dst & 0xFFFu;
+        uint32_t chunk = PAGE_SIZE - page_off;
+
+        if (phys == 0) {
+            dbg_msg("elf", "copy target unmapped");
+            return false;
+        }
+        if (chunk > remaining) {
+            chunk = remaining;
+        }
+
+        memcpy((void *)phys, src, chunk);
+        src += chunk;
+        dst += chunk;
+        remaining -= chunk;
+    }
+
+    return true;
+}
+
+bool load_elf_program_from_vfs(vfs_node_t *node, uint32_t *page_directory, uint32_t *entry_point_out) {
+    if (entry_point_out == 0 || page_directory == 0 || node == 0) {
         return false;
     }
 
@@ -125,13 +185,34 @@ bool load_elf_program_from_vfs(vfs_node_t *node, uint32_t *entry_point_out) {
             return false;
         }
 
-        if (phdr->p_memsz != 0) {
-            paging_mark_user_range(phdr->p_vaddr, (phdr->p_memsz + 0xFFFu) & ~0xFFFu);
+        if (phdr->p_memsz != 0 && !map_segment_pages(page_directory, phdr->p_vaddr, phdr->p_memsz)) {
+            kfree(image);
+            return false;
         }
 
-        memcpy((void *)phdr->p_vaddr, image + phdr->p_offset, phdr->p_filesz);
-        if (phdr->p_memsz > phdr->p_filesz) {
-            memset((void *)(phdr->p_vaddr + phdr->p_filesz), 0, phdr->p_memsz - phdr->p_filesz);
+        if (!copy_segment_data(page_directory, phdr->p_vaddr, image + phdr->p_offset, phdr->p_filesz)) {
+            kfree(image);
+            return false;
+        }
+
+        uint32_t bss_vaddr = phdr->p_vaddr + phdr->p_filesz;
+        uint32_t bss_size = phdr->p_memsz - phdr->p_filesz;
+        if (bss_size > 0) {
+            uint32_t off = 0;
+            while (off < bss_size) {
+                uint32_t addr = bss_vaddr + off;
+                uint32_t phys = page_get_phys(page_directory, addr);
+                if (phys == 0) {
+                    dbg_msg("elf", "bss page unmapped");
+                    kfree(image);
+                    return false;
+                }
+                uint32_t page_off = addr & 0xFFFu;
+                uint32_t chunk = 4096 - page_off;
+                if (chunk > bss_size - off) chunk = bss_size - off;
+                memset((void *)(phys + page_off), 0, chunk);
+                off += chunk;
+            }
         }
 
         dbg_kv("elf", "load_vaddr", phdr->p_vaddr);

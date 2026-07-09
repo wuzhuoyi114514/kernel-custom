@@ -49,6 +49,6 @@ bool ata_init(void);
  * @param buffer 输出缓冲区（必须 >= sector_count * 512）
  * @param sector_count 扇区数量
  */
-void disk_read(uint32_t lba, uint8_t *buffer, uint32_t sector_count);
+bool disk_read(uint32_t lba, uint8_t *buffer, uint32_t sector_count);
 
 #endif

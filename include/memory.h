@@ -5,6 +5,12 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define PAGE_PRESENT  0x001u
+#define PAGE_WRITE    0x002u
+#define PAGE_USER     0x004u
+#define PAGE_PWT      0x008u  /* Write-Through */
+#define PAGE_PCD      0x010u  /* Cache Disable */
+
 /* 预留给用户态程序的固定地址区，便于当前内核直接加载执行 */
 #define USER_PROGRAM_BASE 0x00800000u
 #define USER_PROGRAM_MAX_SIZE (1024u * 1024u)
@@ -22,6 +28,23 @@ struct multiboot_info {
     uint32_t syms[4];
     uint32_t mmap_length;
     uint32_t mmap_addr;
+    uint32_t drives_length;
+    uint32_t drives_addr;
+    uint32_t config_table;
+    uint32_t boot_loader_name;
+    uint32_t apm_table;
+    uint32_t vbe_control_info;
+    uint32_t vbe_mode_info;
+    uint16_t vbe_mode;
+    uint16_t vbe_interface_seg;
+    uint16_t vbe_interface_off;
+    uint16_t vbe_interface_len;
+    uint64_t framebuffer_addr;
+    uint32_t framebuffer_pitch;
+    uint32_t framebuffer_width;
+    uint32_t framebuffer_height;
+    uint8_t  framebuffer_bpp;
+    uint8_t  framebuffer_type;
 } __attribute__((packed));
 
 struct multiboot_mmap_entry {
@@ -42,6 +65,10 @@ void kfree(void *ptr);
 uint32_t pmm_alloc_frame(void);
 void pmm_free_frame(uint32_t phys_addr);
 void paging_mark_user_range(uint32_t phys_addr, size_t size);
+uint32_t *paging_create_user_directory(void);
+void paging_destroy_user_directory(uint32_t *pd);
+void paging_switch_directory(uint32_t *pd);
+bool paging_map_user_page(uint32_t *pd, uint32_t vaddr, uint32_t paddr);
 
 void *pmm_alloc_page(void);
 uint32_t page_get_phys(uint32_t *pd, uint32_t vaddr);

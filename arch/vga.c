@@ -1,4 +1,6 @@
 #include <stdint.h>  // Freestanding 环境下 GCC 依然提供此头文件
+#include "fb.h"
+#include "fbcon.h"
 
 #define VGA_ADDRESS     0xB8000
 #define VGA_WIDTH        80
@@ -40,6 +42,7 @@ static uint8_t g_current_color = DEFAULT_COLOR;
  */
 void vga_set_color(uint8_t fg, uint8_t bg) {
     g_current_color = (bg << 4) | (fg & 0x0F);
+    if (fb_is_ready()) fbcon_set_color(fg, bg);
 }
 
 /**
@@ -47,12 +50,14 @@ void vga_set_color(uint8_t fg, uint8_t bg) {
  */
 void vga_reset_color(void) {
     g_current_color = DEFAULT_COLOR;
+    if (fb_is_ready()) fbcon_reset_color();
 }
 
 /**
  * 1. 更新显卡硬件光标
  */
 void vga_update_cursor() {
+    if (fb_is_ready()) { fbcon_update_cursor(); return; }
     uint16_t pos = cursor_y * VGA_WIDTH + cursor_x;
 
     // 向 VGA 控制器写入低 8 位位置
@@ -87,6 +92,7 @@ void vga_scroll() {
  * 3. 清屏函数
  */
 void clear_screen() {
+    if (fb_is_ready()) { fbcon_clear(); return; }
     uint16_t *vga_buffer = (uint16_t*)VGA_ADDRESS;
     for (int i = 0; i < VGA_HEIGHT * VGA_WIDTH; i++) {
         // 使用当前颜色清屏，允许实现整体更换背景色
@@ -101,17 +107,38 @@ void clear_screen() {
  * 4. 打印单个字符
  */
 void vga_putc(char c) {
-    uint16_t *video_mem = (uint16_t *)VGA_ADDRESS;
+  if (fb_is_ready()) { fbcon_putc(c); return; }
+  uint16_t *video_mem = (uint16_t *)VGA_ADDRESS;
 
-    if (c == '\n') {
-        cursor_x = 0;
-        cursor_y++;
-    } 
-    else if (c == '\b') {
-        if (cursor_x > 0) {
-            cursor_x--;
-        }
-    } 
+  if (c == '\n') {
+    cursor_x = 0;
+    cursor_y++;
+  }
+  else if (c == '\b') {
+    if (cursor_x > 0) {
+      cursor_x--;
+      int offset = cursor_y * VGA_WIDTH + cursor_x;
+      video_mem[offset] = (g_current_color << 8) | ' ';
+    }
+  }
+  else if (c == 0x7F) {
+    // Non-destructive cursor left (DEL character)
+    if (cursor_x > 0) {
+      cursor_x--;
+    } else if (cursor_y > 0) {
+      cursor_y--;
+      cursor_x = VGA_WIDTH - 1;
+    }
+  }
+  else if (c == 0x18) {
+    // Non-destructive cursor right (CAN character)
+    if (cursor_x < VGA_WIDTH - 1) {
+      cursor_x++;
+    } else {
+      cursor_x = 0;
+      cursor_y++;
+    }
+  }
     else {
         int offset = cursor_y * VGA_WIDTH + cursor_x;
         // 【核心修改】将固定的 DEFAULT_COLOR 替换为动态的 g_current_color
@@ -138,6 +165,7 @@ void vga_putc(char c) {
  * 5. 打印字符串
  */
 void vga_puts(const char* str) {
+    if (fb_is_ready()) { fbcon_puts(str); return; }
     int i = 0;
     while (str[i] != '\0') {
         vga_putc(str[i]); 
@@ -146,6 +174,7 @@ void vga_puts(const char* str) {
 }
 
 void vga_print_hex(uint32_t val) {
+    if (fb_is_ready()) { fbcon_print_hex(val); return; }
     char hex_chars[] = "0123456789ABCDEF";
     for (int i = 28; i >= 0; i -= 4) {
         vga_putc(hex_chars[(val >> i) & 0xF]);

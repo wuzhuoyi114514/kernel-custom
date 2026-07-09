@@ -17,7 +17,7 @@ static int history_count = 0;
 static void sys_write_str(const char *s) {
     int len = 0;
     while (s[len]) len++;
-    sys_write(0, s, len);
+    sys_write(1, s, len);
 }
 
 static int strlen(const char *s) {
@@ -203,6 +203,7 @@ static void cmd_help(void) {
     sys_write_str("  unset n    Unset env var\n");
     sys_write_str("  history    Show history\n");
     sys_write_str("  true/false Return 0/1\n");
+    sys_write_str("  <program>  Run an ELF program from disk\n");
 }
 
 static int execute_builtin(int argc, char **argv) {
@@ -266,9 +267,38 @@ static void execute_command(char *cmdline) {
     if (argc == 0) return;
     int ret = execute_builtin(argc, argv);
     if (ret == -1) {
-        sys_write_str(argv[0]);
-        sys_write_str(": command not found\n");
-        last_exit_status = 127;
+        /* Not a builtin — try to load and run as an external ELF program. */
+        char path[LINE_MAX];
+        const char *src = argv[0];
+        /* Strip leading "./" since the kernel resolves from root. */
+        if (src[0] == '.' && src[1] == '/') src += 2;
+        strcpy(path, src);
+
+        ret = sys_exec(path);
+
+        /* If not found and the name has no extension, try appending .elf */
+        if (ret == -1) {
+            int plen = strlen(path);
+            int dot = 0;
+            for (int i = plen - 1; i > 0; i--) {
+                if (path[i] == '/') break;
+                if (path[i] == '.') { dot = 1; break; }
+            }
+            if (!dot && plen + 4 < LINE_MAX) {
+                path[plen]     = '.';
+                path[plen + 1] = 'e';
+                path[plen + 2] = 'l';
+                path[plen + 3] = 'f';
+                path[plen + 4] = '\0';
+                ret = sys_exec(path);
+            }
+        }
+
+        if (ret == -1) {
+            sys_write_str(argv[0]);
+            sys_write_str(": command not found");
+        }
+        last_exit_status = (ret == -1) ? 127 : ret;
     } else {
         last_exit_status = ret;
     }
@@ -289,6 +319,8 @@ static void backspace_n(int n) {
 static void read_line(char *buf, int max) {
     int pos = 0, len = 0;
     int hist_idx = history_count;
+
+    for (int i = 0; i < max; i++) buf[i] = '\0';
 
     for (;;) {
         int c = sys_read_raw();
@@ -326,16 +358,14 @@ static void read_line(char *buf, int max) {
         }
 
         if (c == 0x13) {
-            if (pos > 0) { pos--; sys_write_str("\b"); }
+            if (pos > 0) { pos--; sys_write_str("\x7F"); }
             continue;
         }
 
         if (c == 0x14) {
             if (pos < len) {
-                sys_write_str(&buf[pos]);
-                int moved = len - pos;
-                pos = len;
-                for (int i = 0; i < moved; i++) sys_write_str("\b");
+                sys_write_str("\x18");
+                pos++;
             }
             continue;
         }
@@ -344,7 +374,7 @@ static void read_line(char *buf, int max) {
             sys_clear();
             show_prompt();
             sys_write_str(buf);
-            for (int i = len; i > pos; i--) sys_write_str("\b");
+            for (int i = len; i > pos; i--) sys_write_str("\x7F");
             continue;
         }
 
@@ -360,10 +390,11 @@ static void read_line(char *buf, int max) {
                 pos--;
                 for (int i = pos; i < len - 1; i++) buf[i] = buf[i + 1];
                 len--;
+                buf[len] = '\0';
                 sys_write_str("\b");
                 sys_write_str(&buf[pos]);
                 sys_write_str(" ");
-                for (int i = pos; i < len + 1; i++) sys_write_str("\b");
+                for (int i = pos; i < len + 1; i++) sys_write_str("\x7F");
             }
             continue;
         }
@@ -373,8 +404,9 @@ static void read_line(char *buf, int max) {
             buf[pos] = c;
             pos++;
             len++;
+            buf[len] = '\0';
             sys_write_str(&buf[pos - 1]);
-            for (int i = pos; i < len; i++) sys_write_str("\b");
+            for (int i = pos; i < len; i++) sys_write_str("\x7F");
         }
     }
 }
@@ -392,5 +424,6 @@ void _start(void) {
         read_line(line, sizeof(line));
         if (!line[0]) continue;
         execute_command(line);
+        sys_write_str("\n");
     }
 }

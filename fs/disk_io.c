@@ -36,9 +36,13 @@ struct mbr_sector {
 // ==================== 【核心新增 2】: 动态探测分区函数 ====================
 void probe_ext2_partition(void) {
     uint8_t mbr_buffer[512];
-    
+
     // 读取磁盘第一个物理扇区 (LBA 0)
-    disk_read(0, mbr_buffer, 1);
+    if (!disk_read(0, mbr_buffer, 1)) {
+        dbg_msg("fs", "no disk readable, defaulting to raw lba 0");
+        ext2_start_lba = 0;
+        return;
+    }
     struct mbr_sector *mbr = (struct mbr_sector *)mbr_buffer;
 
     // 如果 MBR 签名有效，就去遍历分区表

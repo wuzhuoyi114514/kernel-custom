@@ -2,8 +2,8 @@
 section .multiboot
 align 4
     dd 0x1BADB002        ; 魔数 (Magic Number)
-    dd 0x41              ; 标志位 (Flags: mem info + mmap)
-    dd -(0x1BADB002 + 0x41) ; 校验和 (Checksum)
+    dd 0x00000003        ; flags: bit0(align)+bit1(mem) — no video request (GRUB2.14 rejects bit2)
+    dd -(0x1BADB002 + 0x00000003) ; checksum
 
 section .text
 global _start
@@ -68,6 +68,36 @@ keyboard_handler_asm:
     out 0x20, al
 
     iret                ; 8. 中断返回
+
+global mouse_handler_asm
+extern mouse_handler
+
+mouse_handler_asm:
+    cli
+    pusha
+    push ds
+    push es
+    push fs
+    push gs
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+
+    call mouse_handler
+
+    pop gs
+    pop fs
+    pop es
+    pop ds
+
+    popa
+
+    mov al, 0x20
+    out 0xA0, al
+    out 0x20, al
+    iret
+
     ; 确保导出符号
 global syscall_handler_asm
 extern c_syscall_handler
@@ -78,23 +108,60 @@ syscall_handler_asm:
     
     push ds             ; 保存用户态数据段
     push es
+    push fs
+    push gs
     
     ; 切换到内核数据段，确保内核里的 C 代码能正常读写全局变量
     mov ax, 0x10        
     mov ds, ax
     mov es, ax
+    mov fs, ax
+    mov gs, ax
     
     ; 把当前的栈指针作为结构体指针参数传给 C 函数
     push esp            
     call c_syscall_handler
-    add esp, 4          ; 平衡栈
+    mov esp, eax        ; 支持上下文切换（SYS_EXIT/SYS_YIELD 时切换栈）
     
-    pop es              ; 恢复用户态段寄存器
+    pop gs
+    pop fs
+    pop es
     pop ds
     popa                ; 恢复用户态通用寄存器
     
     ; 注意：此时主 PIC 不需要发送 EOI（0x20），因为 0x80 是软中断，不占用硬件 IRQ 线路
     iret                ; 完美返回 Ring 3！
+
+global timer_handler_asm
+extern timer_c_handler
+
+timer_handler_asm:
+    cli
+    pusha
+    push ds
+    push es
+    push fs
+    push gs
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+
+    push esp
+    call timer_c_handler
+    mov esp, eax
+
+    pop gs
+    pop fs
+    pop es
+    pop ds
+    popa
+
+    mov al, 0x20
+    out 0x20, al
+    iret
 
 global page_fault_handler_asm
 extern page_fault_handler
