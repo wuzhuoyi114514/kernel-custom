@@ -1,0 +1,30 @@
+Command: python3 tools/test_xhci.py
+Exit status: 0
+ASan/UBSan enabled by the test runner (default).
+The following stdout was copied from the successful tool result; the test was not rerun.
+
+PASS: initially unpowered root ports, power settling, debounce, enumeration
+PASS: initial and post-reset CNR, always-powered root port
+PASS: permanent CNR times out without touching operational registers
+PASS: cooperative BIOS handoff preserves legacy fields and disables SMI sources
+PASS: forced BIOS handoff preserves legacy fields and disables SMI sources
+PASS: rejected BIOS ownership takeover fails safely with a persistent reason
+PASS: cooperative BIOS handoff before CNR release preserves legacy fields and disables SMI sources
+PASS: forced BIOS handoff before CNR release preserves legacy fields and disables SMI sources
+PASS: high PCI MMIO reports its full address and controller identity
+PASS: all-ones MMIO is rejected before controller writes
+PASS: enumeration command timeout survives controller-stop cleanup in diagnostics
+PASS: USB3 link state 6 without CCS recovers via warm reset
+PASS: USB3 link state 10 without CCS recovers via warm reset
+PASS: interrupt scheduling intervals match USB speed and descriptor bInterval
+PASS: keyboard LED initialization, changes, and deduplicated reports
+PASS: LED SET_REPORT STALL disables LED sync but preserves input
+PASS: LED timeout recovers EP0 while keyboard reports continue
+PASS: unsafe EP0 state after Stop Endpoint safely halts controller
+PASS: unrelated required EP0 timeout preserves existing keyboard input
+PASS: unrelated required EP0 timeout preserves subsequent keyboard input
+PASS: required EP0 timeout with unsafe DMA ownership halts controller
+PASS: HID descriptor timeout falls back to working boot keyboard reports
+PASS: HID report protocol STALL falls back to working boot keyboard reports
+PASS: valid HID descriptor retains report protocol and report IDs
+PASS: report-only HID descriptor timeout leaves controller available

@@ -1,0 +1,10 @@
+{
+  "lines": 2048,
+  "batch_lines": 64,
+  "memory_mib": 256,
+  "wall_seconds": 35.72958,
+  "observed_pit_centiseconds": 34,
+  "note": "PIT counts may undercount while syscalls mask interrupts; wall time includes launch and serial drain.",
+  "framebuffer_width": 1280,
+  "framebuffer_height": 800
+}

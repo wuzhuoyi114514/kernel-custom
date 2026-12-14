@@ -1,0 +1,25 @@
+{
+  "checks": [
+    "empty",
+    "typed",
+    "end-backspace",
+    "empty-backspace",
+    "left",
+    "middle-backspace",
+    "middle-insert",
+    "left-bound",
+    "right-bound",
+    "erased",
+    "history-shorter",
+    "history-empty",
+    "enter-before",
+    "enter-whole-command",
+    "wrapped",
+    "wrapped-backspace",
+    "wrapped-erased"
+  ],
+  "framebuffer_width": 1280,
+  "framebuffer_height": 800,
+  "keyboard": "usb",
+  "memory_mib": 256
+}

@@ -1,0 +1,17 @@
+#ifndef _FCNTL_H
+#define _FCNTL_H
+
+#include <syscall.h>
+
+#define O_RDONLY  0
+#define O_WRONLY  1
+#define O_RDWR    2
+#define O_CREAT   0100
+#define O_TRUNC   01000
+#define O_APPEND  02000
+
+static inline int open(const char *pathname, int flags, ...) {
+    return sys_open(pathname, flags);
+}
+
+#endif

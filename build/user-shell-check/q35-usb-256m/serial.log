@@ -1,0 +1,276 @@
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: loading Boot0002 "UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:03.0-1" from PciRoot(0x0)/Pci(0x3,0x0)/USB(0x0,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:03.0-1" from PciRoot(0x0)/Pci(0x3,0x0)/USB(0x0,0x0)
+Antigravity EFI shim
+Loading kernel...
+Kernel file loaded
+Kernel ELF loaded
+Bundled rootfs loaded
+cmdline loaded from file
+Exiting boot services; entering kernel...
+[fb] init: addr=0x80000000 width=1280 height=800 pitch=5120 bpp=32
+[boot] kmain entry
+[boot] mb_magic=0x2BADB002
+[boot] mb_info=0x07FFE000
+[boot] gdt initialized
+[boot] idt initialized
+[mm] initializing memory subsystem
+[mm] mb_magic=0x2BADB002
+[mm] mb_info=0x07FFE000
+[mm] heap_base=0x00255020
+[mm] heap_size=0x00080000
+[mm] total_bytes=0x06FF1000
+[mm] frames=0x00006FF1
+[apic] legacy PIC delivery via LINT0 enabled
+[boot] kernel booting
+[fb] framebuffer console active
+[disk] boot module sectors=0x00008000
+[fs] ext2 found on drive=0x00000002
+[fs] ext2_start_lba=0x00000000
+[fs] superblock read complete
+[fs] ext2 magic ok
+[fs] block_size=0x00000400
+[fs] inode_size=0x00000080
+[fs] superblock_block_size=0x00000400
+[fs] first_data_block=0x00000001
+[fs] runtime_block_size=0x00000400
+[fs] fs_gdt_addr=0x0012C0D4
+[fs] fs_gdt_value=0x0012C0D8
+[fs] gdt0_inode_table=0x00000005
+[fs] root inode is a directory
+[devfs] disk=0x00000002
+[devfs] registered with devices
+[mount] mounted ext2 on /
+[mount] mounted mockfs on /mock
+[mount] mounted devfs on /dev
+[mount] mounted procfs on /proc
+[fs] vfs initialized
+[tty] tty initialized
+[keyboard] PS/2 unavailable, continuing boot
+[mouse] PS/2 unavailable, continuing boot
+[pci] enumeration complete
+[pci] device_count=0x00000007
+[xhci] PCI vendor=0x00001B36
+[xhci] PCI device=0x0000000D
+[xhci] MMIO base=0x81080000
+[xhci] root ports=0x00000008
+[xhci] per-port power control=0x00000000
+[xhci] scratchpad pages=0x00000000
+[xhci] controller running
+[xhci] root port=0x00000001
+[xhci] initial port status=0x00021203
+[xhci] root port=0x00000002
+[xhci] initial port status=0x000202A0
+[xhci] root port=0x00000003
+[xhci] initial port status=0x000202A0
+[xhci] root port=0x00000004
+[xhci] initial port status=0x000202A0
+[xhci] root port=0x00000005
+[xhci] initial port status=0x000202A0
+[xhci] root port=0x00000006
+[xhci] initial port status=0x00020EE1
+[xhci] root port=0x00000007
+[xhci] initial port status=0x000202A0
+[xhci] root port=0x00000008
+[xhci] initial port status=0x000202A0
+[xhci] reset root port=0x00000001
+[xhci] port status before reset=0x00001203
+[xhci] device class not claimed
+[xhci] device removed slot=0x00000001
+[xhci] reset root port=0x00000006
+[xhci] port status before reset=0x00000EE1
+[xhci] keyboard ready
+[xhci] device ready slot=0x00000001
+[xhci] keyboard LEDs=0x00000001
+[boot] interrupts enabled
+Native USB keyboards at startup: 1
+PS/2: unavailable. Live status: cat /proc/input
+[user] loading program from file
+[elf] vfs_id=0x0000001E
+[msp] start=0x00800000
+[msp] end=0x0082E000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00008008
+[elf] load_memsz=0x0002D640
+[elf] entry=0x00800070
+[user] launching user program
+[task] created pid=0x00000001
+$ a cd /tmp
+$ sh /sh-cases.sh red blue > result
+[elf] vfs_id=0x0000001E
+[msp] start=0x00800000
+[msp] end=0x0082E000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00008008
+[elf] load_memsz=0x0002D640
+[elf] entry=0x00800070
+[execve] entry=0x00800070
+[execve] esp=0x00BFFF84
+[task] exit pid=0x00000003
+[task] exit pid=0x00000004
+[task] exit pid=0x00000005
+[task] exit pid=0x00000006
+[task] exit pid=0x00000007
+[elf] vfs_id=0x0000001E
+[msp] start=0x00800000
+[msp] end=0x0082E000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00008008
+[elf] load_memsz=0x0002D640
+[elf] entry=0x00800070
+[execve] entry=0x00800070
+[execve] esp=0x00BFFF64
+[task] exit pid=0x00000008
+[task] exit pid=0x00000009
+[elf] vfs_id=0x0000001E
+[msp] start=0x00800000
+[msp] end=0x0082E000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00008008
+[elf] load_memsz=0x0002D640
+[elf] entry=0x00800070
+[execve] entry=0x00800070
+[execve] esp=0x00BFFF94
+[task] exit pid=0x0000000A
+[elf] vfs_id=0x0000001E
+[msp] start=0x00800000
+[msp] end=0x0082E000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00008008
+[elf] load_memsz=0x0002D640
+[elf] entry=0x00800070
+[execve] entry=0x00800070
+[execve] esp=0x00BFFF80
+[task] exit pid=0x0000000B
+[task] exit pid=0x0000000C
+[task] exit pid=0x0000000D
+[task] exit pid=0x0000000E
+[task] exit pid=0x0000000F
+[task] exit pid=0x00000010
+[task] exit pid=0x00000011
+[task] exit pid=0x00000012
+[task] exit pid=0x00000013
+[task] exit pid=0x00000014
+[task] exit pid=0x00000015
+[task] exit pid=0x00000016
+[task] exit pid=0x00000017
+[task] exit pid=0x00000018
+[task] exit pid=0x00000019
+[task] exit pid=0x0000001A
+[task] exit pid=0x0000001B
+[task] exit pid=0x0000001C
+[task] exit pid=0x0000001D
+[task] exit pid=0x0000001E
+[task] exit pid=0x0000001F
+[task] exit pid=0x00000020
+[task] exit pid=0x00000021
+[task] exit pid=0x00000022
+[task] exit pid=0x00000023
+[task] exit pid=0x00000024
+[task] exit pid=0x00000025
+[task] exit pid=0x00000026
+[task] exit pid=0x00000027
+[task] exit pid=0x00000028
+[task] exit pid=0x00000029
+[task] exit pid=0x0000002A
+[task] exit pid=0x0000002B
+[task] exit pid=0x0000002C
+[task] exit pid=0x0000002D
+[task] exit pid=0x0000002E
+[task] exit pid=0x0000002F
+[task] exit pid=0x00000030
+[task] exit pid=0x00000031
+[task] exit pid=0x00000032
+[task] exit pid=0x00000002
+$ cat result
+args=2,red,blue
+<blue>
+arg=one
+arg=two words
+arg=
+[two words]
+[two]
+[words]
+[]
+[escaped space]
+default
+fallback
+inverted
+alpha:beta gamma
+alpha beta gamma
+last
+stderr
+sort-a sort-b sort-a sort-b sort-*
+file-ok
+color=red
+color=light blue
+0a
+0b
+1a
+1b
+2a
+2b
+math=7
+sub=hello!
+inner:demo:arg
+outer
+from-stdin
+status=7
+background
+wait=1
+function=9
+part=apple
+part=ice cream
+restored=3:one
+part=first
+single
+part=second
+single
+shell-ok
+$ echo bad > input >
+syntax error: missing redirection target
+$ cat input
+alpha beta gamma
+last
+$ echo ac
+ac
+$ echo acbc
+abc
+$ cat input
+alpha beta gamma
+last
+$ cat
+$ echo $?
+130
+$ while true; do true; done
+^C
+$ echo $?
+130
+$ cd /
+$ echo boot-ok
+boot-ok
+$ hello.elf
+[elf] vfs_id=0x00000014
+[msp] start=0x00800000
+[msp] end=0x00801000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00000070
+[elf] load_memsz=0x00000070
+[elf] entry=0x00800000
+[execve] entry=0x00800000
+[execve] esp=0x00BFFF9C
+Hello, World!
+[task] exit pid=0x00000033
+$ hello.elf > /tmp/boot-test
+[elf] vfs_id=0x00000014
+[msp] start=0x00800000
+[msp] end=0x00801000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00000070
+[elf] load_memsz=0x00000070
+[elf] entry=0x00800000
+[execve] entry=0x00800000
+[execve] esp=0x00BFFF9C
+[task] exit pid=0x00000034
+$ cat /tmp/boot-test
+Hello, World!
+$ 

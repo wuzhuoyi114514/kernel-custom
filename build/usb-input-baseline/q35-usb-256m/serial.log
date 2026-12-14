@@ -1,0 +1,175 @@
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: loading Boot0002 "UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:03.0-1" from PciRoot(0x0)/Pci(0x3,0x0)/USB(0x0,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:03.0-1" from PciRoot(0x0)/Pci(0x3,0x0)/USB(0x0,0x0)
+Antigravity EFI shim
+Loading kernel...
+Kernel file loaded
+Kernel ELF loaded
+Bundled rootfs loaded
+cmdline loaded from file
+Exiting boot services; entering kernel...
+[fb] init: addr=0x80000000 width=1280 height=800 pitch=5120 bpp=32
+[boot] kmain entry
+[boot] mb_magic=0x2BADB002
+[boot] mb_info=0x07FFE000
+[boot] gdt initialized
+[boot] idt initialized
+[mm] initializing memory subsystem
+[mm] mb_magic=0x2BADB002
+[mm] mb_info=0x07FFE000
+[mm] alloc_frame=0x00235000
+[mm] heap_base=0x00184010
+[mm] heap_size=0x00080000
+[mm] total_bytes=0x06FF1000
+[mm] frames=0x00006FF1
+[boot] kernel booting
+[fb] framebuffer console active
+[disk] boot module sectors=0x00008000
+[fs] ext2 found on drive=0x00000002
+[fs] ext2_start_lba=0x00000000
+[fs] superblock read complete
+[fs] ext2 magic ok
+[fs] block_size=0x00000400
+[fs] inode_size=0x00000080
+[fs] superblock_block_size=0x00000400
+[fs] first_data_block=0x00000001
+[fs] runtime_block_size=0x00000400
+[fs] fs_gdt_addr=0x001240D4
+[fs] fs_gdt_value=0x001240D8
+[fs] gdt0_inode_table=0x00000005
+[fs] root inode is a directory
+[devfs] disk=0x00000002
+[devfs] registered with devices
+[mount] mounted ext2 on /
+[mount] mounted mockfs on /mock
+[mount] mounted devfs on /dev
+[fs] vfs initialized
+[tty] tty initialized
+[keyboard] PS/2 unavailable, continuing boot
+[mouse] PS/2 unavailable, continuing boot
+[pci] enumeration complete
+[pci] device_count=0x00000007
+[mm] alloc_frame=0x00236000
+[xhci] controller running
+[xhci] keyboard ready
+[boot] interrupts enabled
+[user] loading program from file
+[mm] alloc_frame=0x00237000
+[mm] alloc_frame=0x00238000
+[elf] vfs_id=0x00000017
+[msp] start=0x00800000
+[msp] end=0x00803000
+[msp] addr=0x00800000
+[msp] existing=0x00000000
+[mm] alloc_frame=0x00239000
+[msp] addr=0x00801000
+[msp] existing=0x00000000
+[mm] alloc_frame=0x0023A000
+[msp] addr=0x00802000
+[msp] existing=0x00000000
+[mm] alloc_frame=0x0023B000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00001B48
+[elf] load_memsz=0x00002C40
+[elf] entry=0x00800024
+[user] launching user program
+[mm] alloc_frame=0x0023C000
+[mm] alloc_frame=0x0023D000
+[mm] alloc_frame=0x0023E000
+[mm] alloc_frame=0x0023F000
+[mm] alloc_frame=0x00240000
+[mm] alloc_frame=0x00241000
+[mm] alloc_frame=0x00242000
+[mm] alloc_frame=0x00243000
+[task] created pid=0x00000001
+$ echo boot-ok
+boot-ok
+$ hello.elf
+[mm] alloc_frame=0x00244000
+[mm] alloc_frame=0x00245000
+[mm] alloc_frame=0x00246000
+[mm] alloc_frame=0x00247000
+[mm] alloc_frame=0x00248000
+[mm] alloc_frame=0x00249000
+[mm] alloc_frame=0x0024A000
+[mm] alloc_frame=0x0024B000
+[mm] alloc_frame=0x0024C000
+[mm] alloc_frame=0x0024D000
+[mm] alloc_frame=0x0024E000
+[mm] alloc_frame=0x0024F000
+[mm] alloc_frame=0x00250000
+[mm] alloc_frame=0x00251000
+[mm] alloc_frame=0x00252000
+[elf] vfs_id=0x00000013
+[msp] start=0x00800000
+[msp] end=0x00801000
+[msp] addr=0x00800000
+[msp] existing=0x00000000
+[mm] alloc_frame=0x00253000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00000070
+[elf] load_memsz=0x00000070
+[elf] entry=0x00800000
+[mm] alloc_frame=0x00254000
+[mm] free_frame=0x00246000
+[mm] free_frame=0x00247000
+[mm] free_frame=0x00248000
+[mm] free_frame=0x00249000
+[mm] free_frame=0x0024A000
+[mm] free_frame=0x0024B000
+[mm] free_frame=0x0024C000
+[mm] free_frame=0x0024D000
+[mm] free_frame=0x0024E000
+[mm] free_frame=0x0024F000
+[mm] free_frame=0x00250000
+[mm] free_frame=0x00245000
+[mm] free_frame=0x00244000
+[execve] entry=0x00800000
+[execve] esp=0x00BFFFD4
+Hello, World!
+[task] exit pid=0x00000002
+$ hello.elf > /tmp/boot-test
+[mm] alloc_frame=0x00244000
+[mm] alloc_frame=0x00245000
+[mm] alloc_frame=0x00246000
+[mm] alloc_frame=0x00247000
+[mm] alloc_frame=0x00248000
+[mm] alloc_frame=0x00249000
+[mm] alloc_frame=0x0024A000
+[mm] alloc_frame=0x0024B000
+[mm] alloc_frame=0x0024C000
+[mm] alloc_frame=0x0024D000
+[mm] alloc_frame=0x0024E000
+[mm] alloc_frame=0x0024F000
+[mm] alloc_frame=0x00250000
+[mm] alloc_frame=0x00255000
+[mm] alloc_frame=0x00256000
+[elf] vfs_id=0x00000013
+[msp] start=0x00800000
+[msp] end=0x00801000
+[msp] addr=0x00800000
+[msp] existing=0x00000000
+[mm] alloc_frame=0x00257000
+[elf] load_vaddr=0x00800000
+[elf] load_filesz=0x00000070
+[elf] load_memsz=0x00000070
+[elf] entry=0x00800000
+[mm] alloc_frame=0x00258000
+[mm] free_frame=0x00246000
+[mm] free_frame=0x00247000
+[mm] free_frame=0x00248000
+[mm] free_frame=0x00249000
+[mm] free_frame=0x0024A000
+[mm] free_frame=0x0024B000
+[mm] free_frame=0x0024C000
+[mm] free_frame=0x0024D000
+[mm] free_frame=0x0024E000
+[mm] free_frame=0x0024F000
+[mm] free_frame=0x00250000
+[mm] free_frame=0x00245000
+[mm] free_frame=0x00244000
+[execve] entry=0x00800000
+[execve] esp=0x00BFFFD4
+[task] exit pid=0x00000003
+$ cat /tmp/boot-test
+Hello, World!
+$ 
