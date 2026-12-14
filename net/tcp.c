@@ -30,7 +30,8 @@ static void transmit(struct net_socket *s) {
                       sizeof(s->tcp.rx) - s->queued, s->tcp.tx, s->tcp.length);
     if (s->tcp.attempts++) net.retries++;
     /* A pending ARP lookup is serviced by the next PIT ticks. */
-    unsigned delay = err ? 10 : (TICKS_PER_SECOND << (s->tcp.attempts > 2 ? 2 : s->tcp.attempts - 1));
+    unsigned delay = err && s->tcp.attempts == 1 ? 10 :
+                     (TICKS_PER_SECOND << (s->tcp.attempts > 2 ? 2 : s->tcp.attempts - 1));
     s->tcp.retry = net_ticks() + delay;
 }
 
@@ -95,6 +96,7 @@ int net_listen(struct net_socket *s, int backlog) {
 }
 
 int net_accept(struct net_socket *s, struct net_socket **out) {
+    if (s->error) return -net_error(s);
     if (s->state != LISTENING) return -EINVAL;
     for (unsigned i = 0; i < SOCKETS; i++) {
         struct net_socket *child = &sockets[i];
@@ -175,7 +177,7 @@ void tcp_input(uint32_t src, uint32_t dst, const uint8_t *p, unsigned len) {
         return;
     }
     if (s->state == SYN_RECEIVED) {
-        if (!(flags & ACK) || ack != s->tcp.next || seq != s->tcp.expected) return;
+        if ((flags & (SYN | ACK)) != ACK || ack != s->tcp.next || seq != s->tcp.expected) return;
         s->state = ESTABLISHED;
     }
     if (seq != s->tcp.expected || (flags & SYN)) { acknowledge(s); return; }

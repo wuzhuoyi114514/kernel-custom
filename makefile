@@ -191,7 +191,8 @@ runusb: efi
 $(BUILD_DIR)/OVMF_VARS.4m.fd: ovmf/OVMF_VARS.4m.fd | $(BUILD_DIR)
 	cp $< $@
 
-QEMU_NIC ?= -nic user,model=e1000,ipv6=off
+E1000_NIC = -nic user,model=e1000,ipv6=off
+QEMU_NIC ?= $(if $(filter net=dhcp,$(CMDLINE)),$(E1000_NIC))
 runuefi: efi $(BUILD_DIR)/OVMF_VARS.4m.fd
 	qemu-system-x86_64 -m 256 $(QEMU_NIC) -drive if=pflash,format=raw,readonly=on,file=ovmf/OVMF_CODE.4m.fd -drive if=pflash,format=raw,file=$(BUILD_DIR)/OVMF_VARS.4m.fd -drive if=ide,index=0,format=raw,snapshot=on,file=$(EFI_NAME) -vga std -serial stdio -d int,mmu -D qemu.log
 
@@ -334,6 +335,27 @@ linux-elf-image: $(BUILD_DIR)/my_kernel.bin $(EFI_APP) $(USER_ELFS) $(LINUX_TEST
 
 test-linux-elf: linux-elf-image
 	python3 tools/test_uefi_boot.py --linux-elf --image $(LINUX_DIR)/disk.img --memory 256 --output-dir $(LINUX_DIR)
+
+NET_DIR = $(BUILD_DIR)/network
+$(NET_DIR)/lxnet: tools/linux_net.c
+	mkdir -p $(dir $@)
+	$(CC) -m32 -O2 -Wall -Wextra -static -no-pie -s $< -o $@
+
+.PHONY: test-net net-image
+net-image: $(BUILD_DIR)/my_kernel.bin $(EFI_APP) $(USER_ELFS) $(NET_DIR)/lxnet
+	python3 tools/mk_efi_image.py rootfs --output $(NET_DIR)/rootfs.img $(USER_ELFS) $(NET_DIR)/lxnet
+	EFI_CMDLINE='init=/sh.elf net=dhcp' python3 tools/mk_efi_image.py efi --output $(NET_DIR)/disk.img \
+		--esp-dir $(NET_DIR)/esp --app $(EFI_APP) --kernel $(BUILD_DIR)/my_kernel.bin --rootfs $(NET_DIR)/rootfs.img
+
+.PHONY: test-net-stack
+test-net-stack: | $(BUILD_DIR)
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-fno-omit-frame-pointer -iquote include tools/test_net.c net/ipv4.c net/dhcp.c net/socket.c net/tcp.c \
+		-o $(BUILD_DIR)/test-net-stack
+	$(BUILD_DIR)/test-net-stack
+
+test-net: net-image test-net-stack
+	python3 tools/test_uefi_boot.py --network --image $(NET_DIR)/disk.img --memory 256 --output-dir $(NET_DIR)
 
 .PHONY: test-user-shell
 $(EFI_BUILD_DIR)/shell-disk.img: $(BUILD_DIR)/my_kernel.bin $(EFI_APP) $(USER_ELFS) tools/sh-cases.sh tools/mk_efi_image.py makefile

@@ -23,6 +23,21 @@ void net_close(struct net_socket *s) {
     else s->proto = 0;
 }
 
+/* Link loss wakes waiters on the old address. Wildcard listeners and
+ * loopback remain usable. A pending child has no file to own its slot. */
+void sockets_address_lost(uint32_t ip) {
+    for (unsigned i = 0; i < SOCKETS; i++) {
+        struct net_socket *s = &sockets[i];
+        if (!s->proto || s->local.ip != ip) continue;
+        if (s->proto == IPPROTO_TCP) {
+            if (s->tcp.listener || s->tcp.detached) { s->proto = 0; continue; }
+            s->tcp.flags = 0;
+            s->state = FAILED;
+        }
+        s->error = ENETDOWN;
+    }
+}
+
 static bool in_use(unsigned proto, struct endpoint addr) {
     for (unsigned i = 0; i < SOCKETS; i++) {
         struct net_socket *s = &sockets[i];
@@ -101,6 +116,7 @@ void datagram_input(unsigned proto, struct endpoint src, struct endpoint dst,
 
 int net_send(struct net_socket *s, const void *data, unsigned len, const struct endpoint *to) {
     if (s->proto == IPPROTO_TCP) return tcp_send(s, data, len);
+    if (s->error) return -net_error(s);
     if (!to && !s->peer.ip) return -EDESTADDRREQ;
     struct endpoint dest = to ? *to : s->peer, src;
     int err = source_for(s, dest, &src);
@@ -123,6 +139,7 @@ int net_recv(struct net_socket *s, void *data, unsigned len, struct endpoint *fr
         *from = s->peer;
         return tcp_recv(s, data, len, flags);
     }
+    if (s->error) return -net_error(s);
     if (!s->queued) return -EAGAIN;
     struct datagram *d = &s->udp.packets[s->udp.first];
     *from = d->source;

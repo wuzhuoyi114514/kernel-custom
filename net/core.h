@@ -26,6 +26,7 @@ void datagram_input(unsigned proto, struct endpoint src, struct endpoint dst,
                     const uint8_t *data, unsigned len);
 void tcp_input(uint32_t src, uint32_t dst, const uint8_t *p, unsigned len);
 void tcp_tick(void);
+void sockets_address_lost(uint32_t ip);
 void dhcp_start(void);
 void dhcp_tick(void);
 void dhcp_input(const uint8_t *p, unsigned len);

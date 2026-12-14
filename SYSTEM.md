@@ -58,7 +58,8 @@ PIE 的加载偏移为 `0x08000000`。私有映射区有 28 MiB，栈有 256 KiB
 
 兼容层实现了常用的文件与目录操作、重定向、管道、`fork/execve/waitpid`、
 `brk`、私有 `mmap/mmap2`、`mprotect`、`munmap`、单线程 TLS 和单调时钟。
-尚不支持 ELF64、多线程、完整的信号处理、共享文件映射和 Linux 网络接口。
+Linux i386 程序可以通过独立系统调用或旧式 `socketcall` 使用 IPv4 TCP、UDP 和 ICMP 回显。
+尚不支持 ELF64、多线程、完整的信号处理和共享文件映射。
 未实现的系统调用返回 `ENOSYS`。当前页表只区分可写和只读，无法禁止执行，
 不支持 `PROT_NONE`。缺少 RDRAND 时 `AT_RANDOM` 使用较弱的计时值，
 不能依赖它提供密码学随机性。请只运行可信程序。
@@ -67,6 +68,12 @@ PIE 的加载偏移为 `0x08000000`。私有映射区有 28 MiB，栈有 256 KiB
 以无 libc 的 Linux 程序作为 PID 1，再执行原生 shell。测试覆盖三种 glibc 构建、
 非法镜像和缺失解释器、跨页参数、文件和内存操作、父子进程隔离、异常退出及原生程序。
 测试中两个子进程会分别触发 `SIGSEGV` 和 `SIGILL`，父进程检查终止原因后继续运行。
+
+## IPv4 网络
+
+在宿主运行 `make run-net`，进入用户 shell 后用 `net` 查看 DHCP 配置，
+用 `net ping 10.0.2.2` 检查虚拟网关。默认启动只启用本机回环，
+可以用 `net ping 127.0.0.1` 自测。DNS、HTTP 和套接字用法见 [网络设计](NETWORK.md)。
 
 ## Wayland 图形演示
 
@@ -127,7 +134,7 @@ USB 接口计数也不等同于物理设备数。每次重新打开文件都会�
 
 ## 查询范围
 
-`/proc` 提供 `version`、`uptime`、`meminfo`、`mounts`、`tasks` 和 `input`。
+`/proc` 提供 `version`、`uptime`、`meminfo`、`mounts`、`tasks`、`input` 和 `net`。
 这些文件只读；普通文件描述符在打开时保存内容，分段读取和 seek 使用同一份
 快照。dup/fork 共享文件偏移，最后一个引用关闭时释放快照。
 

@@ -13,6 +13,7 @@ static struct neighbor {
     uint32_t ip, deadline;
     uint8_t mac[6];
     bool valid;
+    unsigned probes;
 } neighbors[8];
 static unsigned victim;
 #define LOOP_SIZE 8
@@ -74,6 +75,7 @@ static void arp_input(const uint8_t *p, unsigned len, const uint8_t *mac) {
     struct neighbor *entry = neighbor(ip);
     memcpy(entry->mac, mac, 6);
     entry->valid = true;
+    entry->probes = 0;
     entry->deadline = ticks + 60 * TICKS_PER_SECOND;
     if (op == 1) arp_send(ip, mac);
 }
@@ -101,6 +103,11 @@ int ip_send(uint32_t src, uint32_t dst, unsigned proto, const uint8_t *p, unsign
         if (due(entry->deadline)) {
             entry->valid = false;
             entry->deadline = ticks + TICKS_PER_SECOND;
+            if (entry->probes == 3) {
+                entry->probes = 0;
+                return -EHOSTUNREACH;
+            }
+            entry->probes++;
             arp_send(hop, NULL);
         }
         if (!entry->valid) return -EAGAIN;
@@ -181,6 +188,7 @@ static void receive(const uint8_t *p, unsigned len) {
 }
 
 void ip_configure(uint32_t ip, uint32_t mask, uint32_t gateway, uint32_t dns) {
+    if (net.ip && net.ip != ip) sockets_address_lost(net.ip);
     if (net.ip != ip || net.mask != mask || net.gateway != gateway)
         memset(neighbors, 0, sizeof(neighbors));
     net.ip = ip; net.mask = mask; net.gateway = gateway; net.dns = dns;

@@ -254,6 +254,9 @@ static int linux_writev(int fd, uint32_t addr, uint32_t count) {
     if (!count) return 0;
     if (count > 1024) return -EINVAL;
     if (!user_buffer(addr, count * sizeof(*vec), false)) return -EFAULT;
+    /* One writev must remain one datagram. Scatter/gather on sockets is
+     * not implemented, and cannot be simulated with repeated writes. */
+    if (f->inet || f->socket) return -EOPNOTSUPP;
     int total = 0;
     for (unsigned i = 0; i < count; i++) {
         uint32_t length = vec[i].length;

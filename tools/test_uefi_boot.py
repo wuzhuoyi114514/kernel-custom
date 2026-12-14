@@ -621,7 +621,14 @@ def test_network(qmp, process, serial, timeout):
                 conn.sendall(b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nAntigravity TCP OK\n")
 
         command(f"net http 10.0.2.2 {tcp.getsockname()[1]}", "Antigravity TCP OK", http)
-    print("PASS: E1000, DHCP, ARP, ICMP, DNS/UDP and HTTP/TCP")
+    command("lxnet", "Linux sockets OK")
+    qmp.call("set_link", {"name": "eth0", "up": False})
+    command("net", "e1000 link down")
+    command("net ping 10.0.2.2", "errno=100")
+    command("net ping 127.0.0.1", "Reply from 127.0.0.1")
+    qmp.call("set_link", {"name": "eth0", "up": True})
+    command("net ping 10.0.2.2", "Reply from 10.0.2.2")
+    print("PASS: E1000, DHCP, ARP, ICMP, DNS/UDP, HTTP/TCP, Linux sockets and link recovery")
 
 
 def test_boot(args, memory):
@@ -653,7 +660,7 @@ def test_boot(args, memory):
         ]
         command.append("-no-shutdown" if args.acpi else "-no-reboot")
         if args.network:
-            command.extend(["-nic", "user,model=e1000,ipv6=off"])
+            command.extend(["-netdev", "user,id=lan,ipv6=off", "-device", "e1000,id=eth0,netdev=lan"])
         if args.usb_hub:
             for depth in range(args.usb_hub_depth):
                 port = "2" + ".1" * depth

@@ -52,6 +52,10 @@ make efi CMDLINE='init=/desktop.elf'
 要把 Linux i386 程序加入根文件系统，见 [Linux ELF 的打包和验证方法](SYSTEM.md#运行-linux-i386-elf)。
 默认构建只安装原生程序。
 
+需要启用有线网络时，使用 `make efi CMDLINE='init=/sh.elf net=dhcp'`。
+当前驱动仅支持一块 PCI 82540EM，已在 QEMU 的 E1000 上验证，实体网卡尚未验证。
+默认配置保留本机回环。启动和排查方法见 [网络设计](NETWORK.md)。
+
 ## 写入 USB 并启动
 
 1. 用 `lsblk -o NAME,SIZE,MODEL,MOUNTPOINTS` 找到目标 USB 整盘设备，
