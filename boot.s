@@ -13,6 +13,7 @@ extern run_shell         ; 声明 C 语言的 shell 入口函数
 _start:
     ; 1. 关中断，防止在初始化过程中被打断
     cli                  
+    cld                  ; C string operations require a clear direction flag
 
     ; 2. 设置栈指针 (ESP)
     ; 必须在调用任何 C 函数之前完成，否则会栈溢出或破坏内存
@@ -41,6 +42,7 @@ global keyboard_handler_asm
 extern keyboard_handler
 
 keyboard_handler_asm:
+    cld
     pusha               ; 1. 压栈保存通用寄存器
     
     push ds             ; 2. 压栈保存原有的段寄存器
@@ -59,14 +61,12 @@ keyboard_handler_asm:
     pop es
     pop ds
     
-    popa                ; 6. 恢复通用寄存器
-
-    ; 7. 发送 EOI（End of Interrupt）给主 PIC
+    ; 发送 EOI（End of Interrupt）给主 PIC
     ; 这一步至关重要！不发 EOI，PIC 的 ISR 寄存器中 IRQ1 位永远不清零，
     ; 导致主 PIC 屏蔽后续所有中断（包括键盘），造成"敲键盘无响应"的 Bug。
     mov al, 0x20
     out 0x20, al
-
+    popa
     iret                ; 8. 中断返回
 
 global mouse_handler_asm
@@ -74,6 +74,7 @@ extern mouse_handler
 
 mouse_handler_asm:
     cli
+    cld
     pusha
     push ds
     push es
@@ -91,11 +92,10 @@ mouse_handler_asm:
     pop es
     pop ds
 
-    popa
-
     mov al, 0x20
     out 0xA0, al
     out 0x20, al
+    popa
     iret
 
     ; 确保导出符号
@@ -104,6 +104,7 @@ extern c_syscall_handler
 
 syscall_handler_asm:
     cli                 ; 关中断
+    cld                 ; iret restores the caller's direction flag
     pusha               ; 压入通用寄存器 (EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI)
     
     push ds             ; 保存用户态数据段
@@ -121,8 +122,13 @@ syscall_handler_asm:
     ; 把当前的栈指针作为结构体指针参数传给 C 函数
     push esp            
     call c_syscall_handler
-    mov esp, eax        ; 支持上下文切换（SYS_EXIT/SYS_YIELD 时切换栈）
-    
+    mov esp, eax        ; 支持上下文切换（SYS_EXIT/SYS_YIELD/SYS_EXEC 时切换栈）
+    jmp syscall_return_asm
+
+; 公共的 syscall 返回路径：弹出保存的帧并 iret 回 Ring 3。
+; 内核续体（kernel_block_trampoline）完成任务后也跳到此处。
+global syscall_return_asm
+syscall_return_asm:
     pop gs
     pop fs
     pop es
@@ -132,11 +138,36 @@ syscall_handler_asm:
     ; 注意：此时主 PIC 不需要发送 EOI（0x20），因为 0x80 是软中断，不占用硬件 IRQ 线路
     iret                ; 完美返回 Ring 3！
 
+; ---------------------------------------------------------------
+; kernel_block_trampoline — 阻塞任务被唤醒后的内核续体入口。
+;
+; 阻塞时，sleep_on() 把任务的保存帧替换为 block_frame，其中：
+;   eip  = kernel_block_trampoline
+;   cs   = 0x08（同环 iret 不会弹 ss/esp）
+;   eflags = 0x2（IF 关）
+;   user_esp 槽 = cont_esp（要恢复的内核栈指针）
+;   user_ss  槽 = cont_ip （续体函数入口）
+;
+; iret 之后 esp 恰好停在 block_frame+60（user_esp 字段），这里读出
+; 两个走私值，恢复内核栈，调用续体函数。续体返回时 eax 携带用户态
+; 系统调用帧地址，交给 syscall_return_asm 弹帧返回用户态。
+; ---------------------------------------------------------------
+global kernel_block_trampoline
+kernel_block_trampoline:
+    cli
+    mov eax, [esp]      ; cont_esp
+    mov ecx, [esp + 4]  ; cont_ip
+    mov esp, eax
+    call ecx            ; 运行续体函数
+    mov esp, eax        ; eax = 用户态 syscall 帧地址
+    jmp syscall_return_asm
+
 global timer_handler_asm
 extern timer_c_handler
 
 timer_handler_asm:
     cli
+    cld
     pusha
     push ds
     push es
@@ -153,14 +184,17 @@ timer_handler_asm:
     call timer_c_handler
     mov esp, eax
 
+    ; Send EOI to the master PIC BEFORE popa: `mov al,0x20` would
+    ; otherwise clobber the low byte of EAX after it was restored.
+    mov al, 0x20
+    out 0x20, al
+
     pop gs
     pop fs
     pop es
     pop ds
     popa
 
-    mov al, 0x20
-    out 0x20, al
     iret
 
 global page_fault_handler_asm
@@ -168,6 +202,7 @@ extern page_fault_handler
 
 page_fault_handler_asm:
     cli
+    cld
     pusha
 
     push ds
@@ -183,16 +218,12 @@ page_fault_handler_asm:
 
     push esp
     call page_fault_handler
-    add esp, 4
+exception_return:
+    test eax, eax
+    jz user_exit_return_stub
+    mov esp, eax
+    jmp syscall_return_asm
 
-    pop gs
-    pop fs
-    pop es
-    pop ds
-
-    popa
-    add esp, 4          ; 丢弃 CPU 自动压入的 error code
-    iret
     global asm_switch_to_user
 extern g_user_kernel_esp
 extern shell_loop
@@ -236,12 +267,14 @@ asm_switch_to_user:
     iret                ; 见证奇迹的降权切换！
 
 ; ==================== 异常处理器 ====================
-; 无错误码的异常 (#DE=0, #NM=7, #DF=8)
+; Supply a dummy error code to keep the C frame uniform.
 %macro ISR_NOERR 1
 global isr_%1
 extern generic_exception_handler
 isr_%1:
     cli
+    cld
+    push dword 0
     pusha
     push ds
     push es
@@ -255,13 +288,7 @@ isr_%1:
     push esp
     push %1
     call generic_exception_handler
-    add esp, 8
-    pop gs
-    pop fs
-    pop es
-    pop ds
-    popa
-    iret
+    jmp exception_return
 %endmacro
 
 ; 有错误码的异常 (#TS=10, #NP=11, #SS=12, #GP=13, #PF=14)
@@ -270,6 +297,7 @@ global isr_%1
 extern generic_exception_handler
 isr_%1:
     cli
+    cld
     pusha
     push ds
     push es
@@ -283,19 +311,13 @@ isr_%1:
     push esp
     push %1
     call generic_exception_handler
-    add esp, 8
-    pop gs
-    pop fs
-    pop es
-    pop ds
-    popa
-    add esp, 4
-    iret
+    jmp exception_return
 %endmacro
 
 ISR_NOERR 0    ; #DE - Divide Error
+ISR_NOERR 6    ; #UD - Invalid Opcode
 ISR_NOERR 7    ; #NM - Device Not Available
-ISR_NOERR 8    ; #DF - Double Fault
+ISR_ERR   8    ; #DF - Double Fault
 ISR_ERR   10   ; #TS - Invalid TSS
 ISR_ERR   11   ; #NP - Segment Not Present
 ISR_ERR   12   ; #SS - Stack-Segment Fault

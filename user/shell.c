@@ -31,21 +31,8 @@ static int strcmp(const char *a, const char *b) {
     return *(unsigned char*)a - *(unsigned char*)b;
 }
 
-static int strncmp(const char *a, const char *b, int n) {
-    for (int i = 0; i < n; i++) {
-        if (a[i] != b[i]) return (unsigned char)a[i] - (unsigned char)b[i];
-        if (a[i] == 0) return 0;
-    }
-    return 0;
-}
-
 static void strcpy(char *dst, const char *src) {
     while ((*dst++ = *src++));
-}
-
-static void strncpy(char *dst, const char *src, int n) {
-    for (int i = 0; i < n - 1 && src[i]; i++) dst[i] = src[i];
-    dst[n - 1] = '\0';
 }
 
 static const char *env_get(const char *name) {

@@ -2,6 +2,7 @@
 #include "debug.h"
 #include "io.h"
 #include "memory.h"
+#include "fbcon.h"
 #include <stdint.h>
 
 #define VBE_DISPI_INDEX_PORT 0x01CE
@@ -27,6 +28,11 @@ static uint32_t g_width;
 static uint32_t g_height;
 static uint32_t g_pitch;
 static uint8_t g_bpp;
+static bool g_red_first;
+
+void fb_set_rgb_order(bool red_first) {
+    g_red_first = red_first;
+}
 
 static void serial_put_hex32(uint32_t v)
 {
@@ -47,26 +53,6 @@ static void serial_put_dec(uint32_t v)
         v /= 10;
     }
     serial_puts(&buf[i]);
-}
-
-static inline void outw(uint16_t port, uint16_t val) {
-    __asm__ volatile ("outw %0, %1" : : "a"(val), "Nd"(port));
-}
-
-static inline uint16_t inw(uint16_t port) {
-    uint16_t ret;
-    __asm__ volatile ("inw %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
-}
-
-static inline void outl(uint16_t port, uint32_t val) {
-    __asm__ volatile ("outl %0, %1" : : "a"(val), "Nd"(port));
-}
-
-static inline uint32_t inl(uint16_t port) {
-    uint32_t ret;
-    __asm__ volatile ("inl %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
 }
 
 static void bochs_vbe_write(uint16_t index, uint16_t value) {
@@ -140,8 +126,9 @@ int bochs_vbe_init_fb(void) {
     }
 
     if (!found) {
-        serial_puts("[fb] WARNING: Bochs VBE device not found via PCI, trying default address\n");
-        lfb_addr = 0xE0000000;
+        /* Real GPUs do not implement the emulator's DISPI ports. */
+        serial_puts("[fb] Bochs VBE device not found\n");
+        return -1;
     }
 
     if (lfb_addr == 0) {
@@ -164,6 +151,7 @@ int bochs_vbe_init_fb(void) {
     }
     paging_switch_directory(kernel_pd);
 
+    fb_set_rgb_order(false);
     fb_init(lfb_addr, 1024, 768, 1024 * 4, 32);
     return 0;
 }
@@ -191,11 +179,19 @@ uint8_t *fb_get_base(void)   { return g_fb; }
 void fb_clear(uint32_t color)
 {
     if (!g_fb_ready) return;
+    fbcon_invalidate();
+    color = fb_native_color(color);
     for (uint32_t y = 0; y < g_height; y++) {
-        for (uint32_t x = 0; x < g_width; x++) {
-            fb_putpixel(x, y, color);
-        }
+        volatile uint32_t *row = (volatile uint32_t *)(g_fb + y * g_pitch);
+        for (uint32_t x = 0; x < g_width; x++) row[x] = color;
     }
+}
+
+uint32_t fb_native_color(uint32_t color) {
+    if (g_red_first)
+        color = (color & 0xFF00FF00u) | ((color & 0xFFu) << 16) |
+                ((color >> 16) & 0xFFu);
+    return color;
 }
 
 void fb_putpixel(int x, int y, uint32_t color)
@@ -204,6 +200,7 @@ void fb_putpixel(int x, int y, uint32_t color)
     if (x < 0 || y < 0) return;
     if ((uint32_t)x >= g_width || (uint32_t)y >= g_height) return;
 
-    uint32_t *pixel = (uint32_t *)(g_fb + y * g_pitch + x * 4);
-    *pixel = color;
+    fbcon_invalidate();
+    volatile uint32_t *pixel = (volatile uint32_t *)(g_fb + y * g_pitch + x * 4);
+    *pixel = fb_native_color(color);
 }

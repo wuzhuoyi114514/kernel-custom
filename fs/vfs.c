@@ -7,6 +7,9 @@
 #include "memory.h"
 #include "string.h"
 #include "shell_state.h"
+#include "devfs.h"
+#include "procfs.h"
+#include "../src/kernel/task.h"
 
 // Define filesystems
 vfs_filesystem_t g_ext2_fs;
@@ -27,6 +30,7 @@ static vfs_fs_type_t g_mock_type;
 static bool ext2_type_mount(vfs_fs_type_t *self, const char *dev,
                             uint32_t flags, vfs_filesystem_t **out_fs,
                             vfs_node_t *out_root) {
+    (void)self; (void)dev; (void)flags;  /* 驱动挂载桩：直接返回已初始化实例 */
     if (g_ext2_fs.ops == NULL) return false; /* not initialized */
     *out_fs = &g_ext2_fs;
     *out_root = g_root_node;
@@ -36,6 +40,7 @@ static bool ext2_type_mount(vfs_fs_type_t *self, const char *dev,
 static bool mock_type_mount(vfs_fs_type_t *self, const char *dev,
                             uint32_t flags, vfs_filesystem_t **out_fs,
                             vfs_node_t *out_root) {
+    (void)self; (void)dev; (void)flags;
     *out_fs = &g_mock_fs;
     *out_root = g_mock_fs_root;
     return true;
@@ -139,18 +144,18 @@ static bool ext2_vfs_lookup(vfs_node_t *parent, const char *name, vfs_node_t *ou
     return true;
 }
 
-static bool ext2_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
+static int ext2_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
     struct ext2_inode inode;
     read_inode(node->internal_id, g_sb, fs_gdt, &inode);
 
-    if (offset >= inode.i_size) return false;
-    if (offset + size > inode.i_size) {
+    if (offset >= inode.i_size) return 0;
+    if (size > inode.i_size - offset) {
         size = inode.i_size - offset;
     }
 
     uint32_t block_size = g_block_size;
     uint8_t *temp_block = kmalloc(block_size);
-    if (!temp_block) return false;
+    if (!temp_block) return -1;
 
     uint32_t bytes_read = 0;
     while (bytes_read < size) {
@@ -162,24 +167,27 @@ static bool ext2_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint
             bytes_to_copy = size - bytes_read;
         }
 
-        // Resolve block_index to physical block_id
+        /* The same scratch block can hold each level of indirection before
+         * it is overwritten with data. Preserve zero pointers as sparse holes. */
         uint32_t block_id = 0;
         if (block_index < 12) {
             block_id = inode.i_block[block_index];
         } else {
-            // Single indirect block
-            uint32_t indirect_block_id = inode.i_block[12];
-            if (indirect_block_id != 0) {
-                uint8_t *indirect_buf = kmalloc(block_size);
-                if (indirect_buf) {
-                    read_fs_block(indirect_block_id, indirect_buf);
-                    uint32_t *entries = (uint32_t *)indirect_buf;
-                    uint32_t entry_index = block_index - 12;
-                    if (entry_index < block_size / 4) {
-                        block_id = entries[entry_index];
-                    }
-                    kfree(indirect_buf);
+            uint32_t count = block_size / 4, index = block_index - 12;
+            uint32_t table = inode.i_block[12];
+            if (index >= count) {
+                index -= count;
+                if (index / count >= count) { kfree(temp_block); return -1; }
+                table = inode.i_block[13];
+                if (table) {
+                    read_fs_block(table, temp_block);
+                    table = ((uint32_t *)temp_block)[index / count];
                 }
+                index %= count;
+            }
+            if (table) {
+                read_fs_block(table, temp_block);
+                block_id = ((uint32_t *)temp_block)[index];
             }
         }
 
@@ -194,12 +202,47 @@ static bool ext2_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint
     }
 
     kfree(temp_block);
-    return true;
+    return (int)size;
 }
 
 static bool ext2_vfs_ls(vfs_node_t *node) {
     if (node->type != VFS_TYPE_DIR) return false;
     ext2_ls(node->internal_id);
+    return true;
+}
+
+static int ext2_vfs_write(vfs_node_t *node, uint32_t offset, uint32_t size,
+                          const uint8_t *buffer) {
+    if (!node || node->type != VFS_TYPE_FILE) return -1;
+    if (!g_sb || !fs_gdt) return -1;
+
+    if (!ext2_write_file(node->internal_id, offset, size, buffer)) return -1;
+
+    /* Refresh the cached node size from the updated inode. */
+    struct ext2_inode inode;
+    read_inode(node->internal_id, g_sb, fs_gdt, &inode);
+    node->size = inode.i_size;
+    return (int)size;
+}
+
+static bool ext2_vfs_create(vfs_node_t *parent, const char *name, vfs_node_t *out_node) {
+    if (!parent || parent->type != VFS_TYPE_DIR || !vfs_name_is_valid(name)) return false;
+    uint32_t ino = ext2_create(parent->internal_id, name);
+    if (ino == 0) return false;
+    return ext2_vfs_lookup(parent, name, out_node);
+}
+
+static bool ext2_vfs_mkdir(vfs_node_t *parent, const char *name, vfs_node_t *out_node) {
+    if (!parent || parent->type != VFS_TYPE_DIR || !vfs_name_is_valid(name)) return false;
+    uint32_t ino = ext2_mkdir(parent->internal_id, name);
+    if (ino == 0) return false;
+    return ext2_vfs_lookup(parent, name, out_node);
+}
+
+static bool ext2_vfs_truncate(vfs_node_t *node) {
+    if (!node || node->type != VFS_TYPE_FILE) return false;
+    if (!ext2_truncate(node->internal_id)) return false;
+    node->size = 0;
     return true;
 }
 
@@ -247,19 +290,19 @@ static bool mock_vfs_lookup(vfs_node_t *parent, const char *name, vfs_node_t *ou
     return false;
 }
 
-static bool mock_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
-    if (node->type != VFS_TYPE_FILE || node->internal_id == 0) return false;
+static int mock_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
+    if (node->type != VFS_TYPE_FILE || node->internal_id == 0) return -1;
 
     uint32_t idx = node->internal_id - 1;
-    if (idx >= MOCK_FILES_COUNT) return false;
+    if (idx >= MOCK_FILES_COUNT) return -1;
 
-    if (offset >= mock_files[idx].size) return false;
-    if (offset + size > mock_files[idx].size) {
+    if (offset >= mock_files[idx].size) return 0;
+    if (size > mock_files[idx].size - offset) {
         size = mock_files[idx].size - offset;
     }
 
     memcpy(buffer, mock_files[idx].content + offset, size);
-    return true;
+    return (int)size;
 }
 
 static bool mock_vfs_ls(vfs_node_t *node) {
@@ -284,13 +327,19 @@ static bool mock_vfs_ls(vfs_node_t *node) {
 static vfs_filesystem_ops_t ext2_ops = {
     .lookup = ext2_vfs_lookup,
     .read = ext2_vfs_read,
-    .ls = ext2_vfs_ls
+    .write = ext2_vfs_write,
+    .create = ext2_vfs_create,
+    .mkdir = ext2_vfs_mkdir,
+    .truncate = ext2_vfs_truncate,
+    .ls = ext2_vfs_ls,
+    .readdir = ext2_vfs_readdir
 };
 
 static vfs_filesystem_ops_t mock_ops = {
     .lookup = mock_vfs_lookup,
     .read = mock_vfs_read,
-    .ls = mock_vfs_ls
+    .ls = mock_vfs_ls,
+    .readdir = NULL
 };
 
 void vfs_init(void) {
@@ -315,13 +364,15 @@ void vfs_init(void) {
     vfs_register_fs_type(&g_mock_type);
 
     ramfs_register();
+    devfs_register();
+    procfs_register();
 
     if (g_sb != NULL) {
         // Ext2 root is inode 2
         struct ext2_inode root_ino;
         read_inode(2, g_sb, fs_gdt, &root_ino);
         vfs_fill_ext2_node(&g_root_node, &g_ext2_fs, 2, "/", &root_ino);
-        vfs_mount("/", "ext2", NULL, MS_RDONLY);
+        vfs_mount("/", "ext2", NULL, 0);
     } else {
         // No on-disk filesystem: use a ramfs as the root so the
         // kernel shell still has a working "/" to operate on.
@@ -337,6 +388,8 @@ void vfs_init(void) {
     g_cwd_node = g_root_node;
 
     vfs_mount("/mock", "mockfs", NULL, 0);
+    vfs_mount("/dev", "devfs", NULL, 0);
+    vfs_mount("/proc", "procfs", NULL, MS_RDONLY | MS_NOEXEC);
 }
 
 static void vfs_path_pop(char *path_buf);
@@ -353,8 +406,8 @@ bool vfs_resolve_path(const char *path, vfs_node_t *out_node) {
         abs_path[1] = '\0';
         path++;
     } else {
-        current_node = g_cwd_node;
-        strncpy(abs_path, g_cwd_path, sizeof(abs_path) - 1);
+        current_node = current_task ? current_task->cwd_node : g_cwd_node;
+        strncpy(abs_path, current_task ? current_task->cwd_path : g_cwd_path, sizeof(abs_path) - 1);
         abs_path[sizeof(abs_path) - 1] = '\0';
     }
 
@@ -418,8 +471,8 @@ bool vfs_resolve_path(const char *path, vfs_node_t *out_node) {
         current_node = next_node;
 
         /* Update absolute path and transparently cross into a mount */
-        strncpy(abs_path, candidate, sizeof(abs_path) - 1);
-        abs_path[sizeof(abs_path) - 1] = '\0';
+        if (strcmp(name, "..") == 0) vfs_path_pop(abs_path);
+        else strcpy(abs_path, candidate);
         me = vfs_mount_lookup(abs_path);
         if (me && strcmp(me->mountpoint, abs_path) == 0) {
             current_node = me->root;
@@ -479,7 +532,7 @@ static bool vfs_path_push(char *path_buf, const char *name) {
     return true;
 }
 
-static bool vfs_update_cwd_path(const char *path) {
+bool vfs_update_cwd_path(char *cwd, const char *path) {
     char new_path[SHELL_CWD_PATH_MAX];
 
     if (!path || *path == '\0') {
@@ -491,7 +544,7 @@ static bool vfs_update_cwd_path(const char *path) {
         new_path[1] = '\0';
         path++;
     } else {
-        strcpy(new_path, g_cwd_path);
+        strcpy(new_path, cwd);
     }
 
     char name[VFS_NAME_MAX + 1];
@@ -520,13 +573,33 @@ static bool vfs_update_cwd_path(const char *path) {
         }
     }
 
-    strcpy(g_cwd_path, new_path);
+    strcpy(cwd, new_path);
     return true;
 }
 
-bool vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
-    if (!node || !node->fs || !node->fs->ops->read) return false;
+int vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
+    if (!node || !node->fs || !node->fs->ops->read) return -1;
     return node->fs->ops->read(node, offset, size, buffer);
+}
+
+int vfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, const uint8_t *buffer) {
+    if (!node || !node->fs || !node->fs->ops->write) return -1;
+    return node->fs->ops->write(node, offset, size, buffer);
+}
+
+bool vfs_create(vfs_node_t *parent, const char *name, vfs_node_t *out_node) {
+    if (!parent || !parent->fs || !parent->fs->ops->create) return false;
+    return parent->fs->ops->create(parent, name, out_node);
+}
+
+bool vfs_mkdir(vfs_node_t *parent, const char *name, vfs_node_t *out_node) {
+    if (!parent || !parent->fs || !parent->fs->ops->mkdir) return false;
+    return parent->fs->ops->mkdir(parent, name, out_node);
+}
+
+bool vfs_truncate(vfs_node_t *node) {
+    if (!node || !node->fs || !node->fs->ops->truncate) return false;
+    return node->fs->ops->truncate(node);
 }
 
 bool vfs_ls(vfs_node_t *node) {
@@ -545,7 +618,6 @@ bool vfs_ls(vfs_node_t *node) {
         const mount_entry_t *me = vfs_mount_get(i);
         if (!me || !me->used) continue;
         const char *mp = me->mountpoint;
-        uint32_t mplen = strlen(mp);
         /* child of current dir: prefix matches and exactly one extra segment */
         if (strncmp(mp, prefix, plen) == 0 && mp[plen] == '/' &&
             strchr(mp + plen + 1, '/') == NULL) {
@@ -560,6 +632,55 @@ bool vfs_ls(vfs_node_t *node) {
     return ret;
 }
 
+bool vfs_readdir(vfs_node_t *node, uint32_t *cookie, struct dirent *out) {
+    if (node && node->fs && node->fs->ops && node->fs->ops->readdir)
+        return node->fs->ops->readdir(node, cookie, out);
+    return false;
+}
+
+bool ext2_vfs_readdir(vfs_node_t *node, uint32_t *cookie, struct dirent *out) {
+    if (!node || !g_sb || !fs_gdt) return false;
+    if (node->type != VFS_TYPE_DIR) return false;
+
+    struct ext2_inode dir_inode;
+    read_inode(node->internal_id, g_sb, fs_gdt, &dir_inode);
+
+    uint32_t block_size = g_block_size;
+    uint8_t *block = kmalloc(block_size);
+    if (!block) return false;
+
+    for (uint32_t i = *cookie / block_size; i < 12 && dir_inode.i_block[i]; i++) {
+        read_fs_block(dir_inode.i_block[i], block);
+        uint32_t offset = *cookie % block_size;
+
+        while (offset + sizeof(struct ext2_dir_entry_2) <= block_size) {
+            struct ext2_dir_entry_2 *de = (struct ext2_dir_entry_2 *)(block + offset);
+            if (de->rec_len < sizeof(*de) + de->name_len || de->rec_len > block_size - offset) {
+                kfree(block);
+                return false;
+            }
+            offset += de->rec_len;
+            *cookie = i * block_size + offset;
+
+            if (de->inode) {
+                out->d_ino = de->inode;
+                out->d_off = *cookie;
+                out->d_reclen = sizeof(struct dirent);
+                out->d_type = de->file_type;
+                uint32_t name_len = de->name_len < sizeof(out->d_name) - 1 ? de->name_len : sizeof(out->d_name) - 1;
+                for (uint32_t j = 0; j < name_len; j++) out->d_name[j] = de->name[j];
+                out->d_name[name_len] = '\0';
+                kfree(block);
+                return true;
+            }
+        }
+        *cookie = (i + 1) * block_size;
+    }
+
+    kfree(block);
+    return false;
+}
+
 bool vfs_cd(const char *path) {
     vfs_node_t target;
     if (!vfs_resolve_path(path, &target)) {
@@ -572,7 +693,7 @@ bool vfs_cd(const char *path) {
         return false;
     }
 
-    if (!vfs_update_cwd_path(path)) {
+    if (!vfs_update_cwd_path(g_cwd_path, path)) {
         vga_puts("cd: Path too long.\n");
         return false;
     }
@@ -597,22 +718,22 @@ bool vfs_cat(const char *path) {
         return false;
     }
 
-    uint8_t *buf = kmalloc(file_node.size + 1);
-    if (!buf) {
-        vga_puts("cat: Out of memory.\n");
-        return false;
+    /* Virtual files may have size 0. Let each filesystem decide EOF, and
+     * avoid allocating a complete disk file on the small kernel heap. */
+    uint8_t buf[257];
+    uint32_t offset = 0;
+    for (;;) {
+        int count = vfs_read(&file_node, offset, sizeof(buf) - 1u, buf);
+        if (count < 0 || count >= (int)sizeof(buf) ||
+            (uint32_t)count > UINT32_MAX - offset) {
+            vga_puts("cat: Read error.\n");
+            return false;
+        }
+        if (!count) break;
+        buf[count] = '\0';
+        vga_puts((const char *)buf);
+        offset += count;
     }
-
-    if (!vfs_read(&file_node, 0, file_node.size, buf)) {
-        vga_puts("cat: Read error.\n");
-        kfree(buf);
-        return false;
-    }
-
-    buf[file_node.size] = '\0';
-    vga_puts((const char *)buf);
     vga_puts("\n");
-
-    kfree(buf);
     return true;
 }

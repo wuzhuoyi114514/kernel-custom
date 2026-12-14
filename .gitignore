@@ -1,0 +1,2 @@
+# Keep the large local QEMU trace out of Git. The uploaded snapshot is qemu.log.gz.
+/qemu.log

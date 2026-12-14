@@ -51,16 +51,16 @@ static bool ramfs_lookup(vfs_node_t *parent, const char *name, vfs_node_t *out) 
     return false;
 }
 
-static bool ramfs_read(vfs_node_t *node, uint32_t off, uint32_t size, uint8_t *buf) {
+static int ramfs_read(vfs_node_t *node, uint32_t off, uint32_t size, uint8_t *buf) {
     ramfs_sb_t *sb = (ramfs_sb_t *)node->fs->private_data;
-    if (node->internal_id == 0) return false;
+    if (node->internal_id == 0) return -1;
     uint32_t idx = node->internal_id - 1;
-    if (idx >= sb->count) return false;
-    if (off >= sb->files[idx].size) return false;
-    if (off + size > sb->files[idx].size)
+    if (idx >= sb->count) return -1;
+    if (off >= sb->files[idx].size) return 0;
+    if (size > sb->files[idx].size - off)
         size = sb->files[idx].size - off;
     memcpy(buf, sb->files[idx].data + off, size);
-    return true;
+    return (int)size;
 }
 
 static bool ramfs_ls(vfs_node_t *node) {
@@ -102,6 +102,7 @@ static vfs_fs_type_t g_ramfs_type;
 static bool ramfs_mount(vfs_fs_type_t *self, const char *dev,
                         uint32_t flags, vfs_filesystem_t **out_fs,
                         vfs_node_t *out_root) {
+    (void)self; (void)dev; (void)flags;
     ramfs_sb_t *sb = kmalloc(sizeof(ramfs_sb_t));
     if (!sb) return false;
     memset(sb, 0, sizeof(*sb));

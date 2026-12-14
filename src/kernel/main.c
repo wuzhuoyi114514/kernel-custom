@@ -1,7 +1,20 @@
+/*
+ * src/kernel/main.c — Antigravity OS kernel entry point and core logic.
+ *
+ * This file contains:
+ *   - kmain(): kernel initialization (GDT, IDT, memory, VFS, framebuffer, etc.)
+ *   - c_syscall_handler(): interrupt 0x80 dispatcher for user-mode syscalls
+ *   - shell_loop()/handle_command(): kernel interactive shell
+ *   - run_user_program_from_file(): ELF loader and task launcher
+ *
+ * Syscall convention: eax=syscall_number, ebx/ecx/edx/esi/edi=args 1-5.
+ * Kernel load address: 0x00100000 (1 MiB). User program base: 0x00800000.
+ */
 #include <stdint.h>
 #include <stddef.h>
 #include "ext2.h"
 #include "ata.h"
+#include "disk.h"
 #include "debug.h"
 #include "keyboard.h"
 #include "idt.h"
@@ -9,6 +22,7 @@
 #include "path.h"
 #include "memory.h"
 #include "fb.h"
+#include "fbcon.h"
 #include "string.h"
 #include "fs_runtime.h"
 #include "shell_state.h"
@@ -18,11 +32,21 @@
 #include "shell_api.h"
 #include "syscall.h"
 #include "vfs.h"
+#include "fd.h"
 #include "mount.h"
 #include "task.h"
 #include "tty.h"
 #include "window.h"
 #include "mouse.h"
+#include "dmesg.h"
+#include "console.h"
+#include "usb.h"
+#include "apic.h"
+#include "acpi.h"
+#include "errno.h"
+#include "procfs.h"
+#include "net.h"
+#include <sys/socket.h>
 
 #define GDT_KERNEL_CODE 0x08
 #define GDT_KERNEL_DATA 0x10
@@ -33,8 +57,44 @@
 #define MAX_HISTORY 30  // 最多保存 30 条历史记录
 
 char g_init_path[128] = "./desktop.elf";
+static bool network_dhcp;
+
+/* UEFI GOP memory is directly addressable before the kernel enables paging.
+ * Start the text console here so a machine without a serial port can show
+ * where boot stops. The framebuffer must fit in the kernel's 32-bit address
+ * space; high GOP addresses continue through the existing fallback path. */
+static int init_early_gop_console(uint32_t mb_info_addr) {
+    if (mb_info_addr == 0) return 0;
+
+    struct multiboot_info *mb = (struct multiboot_info *)mb_info_addr;
+    if (!(mb->flags & (1u << 12)) || mb->framebuffer_type != 1 ||
+        mb->framebuffer_bpp != 32 || mb->framebuffer_addr == 0 ||
+        mb->framebuffer_addr >= 0x100000000ULL) {
+        return 0;
+    }
+
+    uint64_t size = (uint64_t)mb->framebuffer_pitch * mb->framebuffer_height;
+    uint64_t end = mb->framebuffer_addr + size;
+    if (mb->framebuffer_width == 0 || mb->framebuffer_height == 0 ||
+        mb->framebuffer_width > 8192 || mb->framebuffer_height > 8192 ||
+        mb->framebuffer_pitch < mb->framebuffer_width * 4u ||
+        size == 0 || size > 256u * 1024u * 1024u ||
+        end < mb->framebuffer_addr || end > 0x100000000ULL) {
+        return 0;
+    }
+
+    fb_set_rgb_order(mb->framebuffer_red_field_position == 0 &&
+                     mb->framebuffer_blue_field_position == 16);
+    fb_init(mb->framebuffer_addr, mb->framebuffer_width,
+            mb->framebuffer_height, mb->framebuffer_pitch,
+            mb->framebuffer_bpp);
+    fbcon_init();
+    clear_screen();
+    return 1;
+}
 
 static void parse_init_cmdline(uint32_t mb_info_addr) {
+    if (!mb_info_addr) return;
     struct multiboot_info *mb = (struct multiboot_info *)mb_info_addr;
     if (!(mb->flags & (1 << 2)) || mb->cmdline == 0) return;
     const char *cmdline = (const char *)mb->cmdline;
@@ -44,15 +104,32 @@ static void parse_init_cmdline(uint32_t mb_info_addr) {
         for (int i = 0; prefix[i]; i++) {
             if (p[i] != prefix[i]) { match = 0; break; }
         }
-        if (match) {
+        if (match && (p == cmdline || p[-1] == ' ' || p[-1] == '\t')) {
             const char *val = p + 5;
             int i = 0;
-            while (val[i] && val[i] != ' ' && i < 127) {
+            while (val[i] && val[i] != ' ' && val[i] != '\t' &&
+                   val[i] != '\r' && val[i] != '\n' && i < 127) {
                 g_init_path[i] = val[i];
                 i++;
             }
             g_init_path[i] = '\0';
-            return;
+            break;
+        }
+    }
+    /* boot_silent / quiet: keep the log in the ring buffer but never
+     * echo it to the screen, even during the boot phase. */
+    for (const char *p = cmdline; *p; p++) {
+        int at_start = (p == cmdline || p[-1] == ' ' || p[-1] == '\t');
+        if (at_start && !strncmp(p, "net=dhcp", 8) &&
+            (!p[8] || p[8] == ' ' || p[8] == '\t' || p[8] == '\r' || p[8] == '\n'))
+            network_dhcp = true;
+        if (at_start && strncmp(p, "boot_silent", 11) == 0 &&
+            (p[11] == '\0' || p[11] == ' ')) {
+            console_set_boot_silent(1);
+        }
+        if (at_start && strncmp(p, "quiet", 5) == 0 &&
+            (p[5] == '\0' || p[5] == ' ')) {
+            console_set_boot_silent(1);
         }
     }
 }
@@ -80,7 +157,7 @@ struct gdt_ptr {
   uint32_t base;
 } __attribute__((packed));
 
-struct gdt_entry gdt[6];
+struct gdt_entry gdt[7];
 struct gdt_ptr gp;
 struct tss_entry tss;
 uint32_t g_user_kernel_esp = 0;
@@ -102,11 +179,15 @@ static void gdt_set_gate(int num, uint32_t base, uint32_t limit,
   gdt[num].access      = access;
 }
 
+void gdt_set_tls(uint32_t base) {
+  gdt_set_gate(6, base, 0xfffff, 0xf2, 0xcf);
+}
+
 void tss_init(uint32_t ss0, uint32_t esp0) {
   uint32_t base = (uint32_t)&tss;
   uint32_t limit = sizeof(tss) - 1;
 
-  for(int i = 0; i < sizeof(tss); i++) ((char*)&tss)[i] = 0;
+  for(uint32_t i = 0; i < sizeof(tss); i++) ((char*)&tss)[i] = 0;
 
   tss.ss0 = ss0;
   tss.esp0 = esp0;
@@ -134,27 +215,38 @@ void gdt_init()
 
 #define VGA_ADDRESS 0xB8000
 
+/* Forward declarations for refactored shell helpers */
+static void shell_emit_prompt(void);
+static void shell_history_add(const char *line);
+static void shell_handle_history_up(char *buf, int *pos, int *len);
+static void shell_handle_history_down(char *buf, int *pos, int *len);
+static void shell_handle_backspace(char *buf, int *pos, int *len);
+static void shell_insert_char(char *buf, int c, int *pos, int *len);
+static void emit_prog_loop(uint8_t *prog, uint8_t *msg);
+
 void handle_command(char *cmd);
 void shell_backspace(int *pos);
 void shell_loop(void);
 extern void user_exit_return_stub(void);
 static const char *user_msg = "Hello from Ring 3 Syscall!\n";
 
-void generic_exception_handler(uint32_t vector, uint32_t esp) {
+uint32_t generic_exception_handler(uint32_t vector, uint32_t esp) {
     uint32_t *stack = (uint32_t *)esp;
     uint32_t eip = stack[13];
-    uint32_t error_code = (vector >= 10 && vector <= 14) ? stack[14] : 0;
-
-    (void)error_code;
+    uint32_t error_code = stack[12];
+    if ((stack[14] & 3) == 3 && vector != 8) {
+        dbg_kv("task", "faulting instruction", eip);
+        return task_fault(vector == 0 ? 8 : vector == 6 ? 4 : 11);
+    }
 
     const char *names[] = {
-        "#DE Divide Error", "", "", "", "", "", "", "",
-        "#NM Device Not Available", "", "#DF Double Fault",
-        "", "#TS Invalid TSS", "#NP Segment Not Present",
-        "#SS Stack-Segment Fault", "#GP General Protection Fault",
-        "#PF Page Fault"
+        [0] = "#DE Divide Error", [6] = "#UD Invalid Opcode",
+        [7] = "#NM Device Not Available", [8] = "#DF Double Fault",
+        [10] = "#TS Invalid TSS", [11] = "#NP Segment Not Present",
+        [12] = "#SS Stack-Segment Fault", [13] = "#GP General Protection Fault"
     };
-    const char *name = (vector < 17) ? names[vector] : "Unknown Exception";
+    const char *name = vector < sizeof(names) / sizeof(names[0]) && names[vector] ?
+                       names[vector] : "Unknown Exception";
 
     vga_set_color(COLOR_WHITE, COLOR_RED);
     vga_puts("\n!!! KERNEL EXCEPTION !!!\n");
@@ -182,20 +274,121 @@ void shell_reset(void)
     g_shell_needs_reset = 1;
 }
 
+/* The syscall gate masks IRQs already. The kernel shell enters with IF set.
+ * Keep the last cache write and the power request together on this CPU. */
+static int system_power(uint32_t action)
+{
+    if (action != POWER_OFF && action != POWER_REBOOT) return -EINVAL;
+    uint32_t flags;
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+    int result = -EIO;
+    if (!buffer_sync()) {
+        dbg_warn("power", "filesystem sync failed");
+    } else {
+        result = action == POWER_OFF ? acpi_shutdown() : acpi_reboot();
+    }
+    __asm__ volatile("pushl %0; popfl" : : "r"(flags) : "memory", "cc");
+    return result;
+}
+
+/*
+ * c_syscall_handler — interrupt 0x80 dispatch table.
+ *
+ * Called from boot.s:syscall_handler_asm with syscall number in eax and
+ * arguments in ebx/ecx/edx/esi/edi. Returns result in eax (or new ESP for
+ * scheduling syscalls like SYS_EXIT, SYS_YIELD, SYS_EXEC).
+ */
 uint32_t c_syscall_handler(struct syscall_regs *regs) {
+  task_reap_collected();
   uint32_t syscall_num = regs->eax;
+  if (current_task && current_task->linux32.active) {
+      syscall_num = linux_dispatch(regs);
+      if (!syscall_num) return (uint32_t)regs;
+  }
 
   switch (syscall_num) {
+    case SYS_WM_INFO: {
+        struct wm_info *info = (struct wm_info *)regs->ebx;
+        regs->eax = -1;
+        if (current_task && fb_is_ready() &&
+            paging_user_buffer(current_task->page_directory, regs->ebx, sizeof(*info), true)) {
+            info->width = fb_get_width();
+            info->height = fb_get_height();
+            memcpy(info->font, g_font, sizeof(info->font));
+            regs->eax = 0;
+        }
+        break;
+    }
+    case SYS_WM_BLIT: {
+        uint32_t width = regs->esi, height = regs->edi;
+        regs->eax = -1;
+        if (current_task && width && height && height <= 131072u / width &&
+            paging_user_buffer(current_task->page_directory, regs->ebx, width * height * 4, false))
+            regs->eax = wm_blit((const uint32_t *)regs->ebx, regs->ecx, regs->edx, width, height);
+        break;
+    }
+    case SYS_WM_EVENT:
+        regs->eax = -2;
+        if (current_task && paging_user_buffer(current_task->page_directory, regs->ebx,
+                                              sizeof(struct mouse_event), true))
+            regs->eax = wm_event((struct mouse_event *)regs->ebx, regs->ecx != 0);
+        break;
+    case SYS_POWER:
+        /* No user IDs yet. Reserve power control for init. Orphans also
+         * have a parent PID of zero, so test the task's own PID. */
+        regs->eax = (!current_task || current_task->pid != 1) ?
+                    (uint32_t)-EACCES : (uint32_t)system_power(regs->ebx);
+        break;
     case SYS_WRITE: {
-                if (regs->ebx != 1 && regs->ebx != 2) {
+                int fd = (int)regs->ebx;
+                const char *buf = (const char *)regs->ecx;
+                uint32_t len = regs->edx;
+
+                if (!current_task) {
+                    /* No user task (kernel shell context): fall back to tty. */
+                    if (fd == FD_STDOUT || fd == FD_STDERR) {
+                        tty_write(buf, len);
+                        regs->eax = len;
+                    } else {
+                        regs->eax = (uint32_t)-1;
+                    }
+                    break;
+                }
+
+                file_t *f = fd_get_file(current_task->fd_table, fd);
+                if (!f) { regs->eax = (uint32_t)-1; break; }
+                if ((f->flags & 3u) == O_RDONLY) { regs->eax = (uint32_t)-1; break; }
+                if (f->inet) {
+                    regs->eax = inet_io(f, (void *)buf, len, true);
+                    break;
+                }
+                if (f->socket) {
+                    regs->eax = local_socket_io(f->socket, (void *)buf, len, true);
+                    break;
+                }
+                if (f->shared) { regs->eax = -EINVAL; break; }
+
+                if (f->is_pipe) {
+                    /* Fast path: data/space available. */
+                    int n = pipe_write(f->pipe, (const uint8_t *)buf, len);
+                    if (n != -1) { regs->eax = (uint32_t)n; break; }
+
+                    /* Would block. EPIPE if the reader is gone. */
+                    if (f->pipe->read_closed) { regs->eax = (uint32_t)-1; break; }
+
+                    task_t *blk = current_task;
+                    uint32_t sched = sleep_on(&f->pipe->write_wait,
+                                             (uint32_t)pipe_write_cont);
+                    if (sched) return sched;
+
+                    /* Aborted (no runnable task): stay in this syscall. */
+                    if (blk) blk->kernel_esp = (uint32_t)regs;
                     regs->eax = (uint32_t)-1;
                     break;
                 }
 
-                const char *buf = (const char *)regs->ecx;
-                uint32_t len = regs->edx;
-                tty_write(buf, len);
-                regs->eax = len;
+                int written = fd_write_data(f, buf, len);
+                regs->eax = written < 0 && current_task->linux32.active ? -EIO : written;
                 break;
             }
     case SYS_CLEAR: {
@@ -230,13 +423,84 @@ case SYS_READ_RAW: {
         break;
       }
 case SYS_READ: {
+        int fd = (int)regs->ebx;
         char *buf = (char *)regs->ecx;
         uint32_t max_len = regs->edx;
-        regs->eax = (uint32_t)tty_read(buf, max_len);
+
+        if (!current_task) {
+            if (fd == FD_STDIN) {
+                regs->eax = (uint32_t)tty_read(buf, max_len);
+            } else {
+                regs->eax = (uint32_t)-1;
+            }
+            break;
+        }
+
+        file_t *f = fd_get_file(current_task->fd_table, fd);
+        if (!f) { regs->eax = (uint32_t)-1; break; }
+        if ((f->flags & 3u) == O_WRONLY) { regs->eax = (uint32_t)-1; break; }
+        if (!max_len) { regs->eax = 0; break; }
+        if (f->inet) {
+            regs->eax = inet_io(f, buf, max_len, false);
+            break;
+        }
+        if (f->socket) {
+            regs->eax = local_socket_io(f->socket, buf, max_len, false);
+            break;
+        }
+        if (f->shared) { regs->eax = -EINVAL; break; }
+
+        if (f->is_pipe) {
+            /* Fast path: data/EOF available. */
+            int n = pipe_read(f->pipe, (uint8_t *)buf, max_len);
+            if (n != -1) { regs->eax = (uint32_t)n; break; }
+
+            /* Would block (empty pipe, writer still open). */
+            task_t *blk = current_task;
+            uint32_t sched = sleep_on(&f->pipe->read_wait, (uint32_t)pipe_read_cont);
+            if (sched) return sched;
+
+            /* Aborted (no runnable task): stay in this syscall. */
+            if (blk) blk->kernel_esp = (uint32_t)regs;
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+
+        if (f->node.type == VFS_TYPE_CHAR) {
+            regs->eax = (uint32_t)vfs_read(&f->node, 0, max_len, (uint8_t *)buf);
+            break;
+        }
+
+        if (f->node.type != VFS_TYPE_FILE) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+
+        /* The filesystem owns EOF: generated files such as /proc entries
+         * report size zero, and cached sizes may be stale after a write. */
+        int nread;
+        if (f->snapshot) {
+            uint32_t available = f->offset < f->node.size ? f->node.size - f->offset : 0;
+            uint32_t count = max_len < available ? max_len : available;
+            memcpy(buf, f->snapshot + (count ? f->offset : 0), count);
+            nread = (int)count;
+        } else {
+            nread = vfs_read(&f->node, f->offset, max_len, (uint8_t *)buf);
+        }
+        if (nread < 0) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        f->offset += (uint32_t)nread;
+        regs->eax = (uint32_t)nread;
         break;
       }
     case SYS_EXEC: {
                 const char *filepath = (const char *)regs->ebx;
+                if (!current_task || paging_user_strlen(current_task->page_directory, filepath, 4096) < 0) {
+                    regs->eax = (uint32_t)-1;
+                    break;
+                }
 
                 uint32_t inode_num = resolve_path(filepath);
                 if (inode_num == 0) {
@@ -251,8 +515,8 @@ case SYS_READ: {
                     break;
                 }
 
-                uint32_t entry_point = 0;
-                if (!load_elf_program_from_inode(inode_num, page_directory, &entry_point)) {
+                struct elf_image image;
+                if (!load_elf_program_from_inode(inode_num, page_directory, &image)) {
                     dbg_msg("exec", "elf load failed");
                     paging_destroy_user_directory(page_directory);
                     regs->eax = (uint32_t)-1;
@@ -264,13 +528,14 @@ case SYS_READ: {
                 current_task->kernel_esp = (uint32_t)regs;
 
                 /* Create the child task. */
-                if (task_create(entry_point, page_directory, USER_STACK_TOP) != 0) {
+                if (task_create_elf(&image, page_directory, filepath) != 0) {
                     dbg_msg("exec", "task_create failed");
                     paging_destroy_user_directory(page_directory);
                     regs->eax = (uint32_t)-1;
                     break;
                 }
                 uint32_t child_pid = task_last_created_pid();
+                task_set_name(child_pid, filepath);
                 dbg_kv("exec", "child pid", child_pid);
 
                 /* Block the shell until the child exits. */
@@ -374,6 +639,202 @@ case SYS_MOUSE_READ: {
         regs->eax = (uint32_t)mouse_event_pop(ev);
         break;
       }
+      case SYS_OPEN: {
+        const char *pathname = (const char *)regs->ebx;
+        uint32_t flags = regs->ecx;
+        regs->eax = (uint32_t)do_open(pathname, flags);
+        break;
+      }
+      case SYS_CLOSE: {
+        int fd = (int)regs->ebx;
+        regs->eax = (uint32_t)do_close(fd);
+        break;
+      }
+      case SYS_TTY_INTERRUPT:
+        regs->eax = keyboard_take_interrupt();
+        break;
+      case SYS_ISATTY: {
+        file_t *file = current_task ? fd_get_file(current_task->fd_table, (int)regs->ebx) : NULL;
+        regs->eax = file && !file->is_pipe && file->node.type == VFS_TYPE_CHAR &&
+                    !strcmp(file->node.name, "tty");
+        break;
+      }
+      case SYS_GETDENTS: {
+        int fd = (int)regs->ebx;
+        struct dirent *dirp = (struct dirent *)regs->ecx;
+        uint32_t count = regs->edx;
+        regs->eax = (uint32_t)do_getdents(fd, dirp, count);
+        break;
+      }
+      case SYS_STAT: {
+        const char *pathname = (const char *)regs->ebx;
+        struct stat *statbuf = (struct stat *)regs->ecx;
+        regs->eax = (uint32_t)do_stat(pathname, statbuf);
+        break;
+      }
+      case SYS_LSEEK: {
+        int fd = (int)regs->ebx;
+        uint32_t offset = regs->ecx;
+        int whence = (int)regs->edx;
+        regs->eax = (uint32_t)do_lseek(fd, offset, whence);
+        break;
+      }
+      case SYS_GETPPID: {
+        regs->eax = (uint32_t)do_getppid();
+        break;
+      }
+      case SYS_GETPID: {
+        regs->eax = (uint32_t)do_getpid();
+        break;
+      }
+      case SYS_GETCWD: {
+        char *buf = (char *)regs->ebx;
+        uint32_t size = regs->ecx;
+        regs->eax = (uint32_t)do_getcwd(buf, size);
+        break;
+      }
+      case SYS_CHDIR: {
+        const char *path = (const char *)regs->ebx;
+        regs->eax = (uint32_t)do_chdir(path);
+        break;
+      }
+      case SYS_DUP2: {
+        int oldfd = (int)regs->ebx;
+        int newfd = (int)regs->ecx;
+        regs->eax = (uint32_t)do_dup2(oldfd, newfd);
+        break;
+      }
+      case SYS_BRK: {
+        void *brk = (void *)regs->ebx;
+        regs->eax = (uint32_t)do_brk(brk);
+        break;
+      }
+      case SYS_PIPE: {
+        int *pipefd = (int *)regs->ebx;
+        regs->eax = (uint32_t)do_pipe(pipefd);
+        break;
+      }
+      case SYS_ACCESS: {
+        const char *pathname = (const char *)regs->ebx;
+        int mode = (int)regs->ecx;
+        regs->eax = (uint32_t)do_access(pathname, mode);
+        break;
+      }
+      case SYS_MKDIR: {
+        const char *path = (const char *)regs->ebx;
+        regs->eax = (uint32_t)do_mkdir(path);
+        break;
+      }
+      case SYS_KILL: {
+        int pid = (int)regs->ebx;
+        int sig = (int)regs->ecx;
+        regs->eax = (uint32_t)do_kill(pid, sig);
+        if (current_task && current_task->state == TASK_ZOMBIE) {
+            /* We killed ourselves: switch away. */
+            uint32_t new_esp = do_schedule();
+            if (new_esp) return new_esp;
+            paging_switch_directory(kernel_pd);
+            shell_reset();
+            __asm__ __volatile__("mov %0, %%esp" :: "r"(g_user_kernel_esp));
+            __asm__ __volatile__("sti");
+            shell_loop();
+            __builtin_unreachable();
+        }
+        break;
+      }
+      case SYS_SIGNAL: {
+        int signum = (int)regs->ebx;
+        void *handler = (void *)regs->ecx;
+        regs->eax = (uint32_t)do_signal(signum, handler);
+        break;
+      }
+      case SYS_FB_GET: {
+        uint32_t *args = (uint32_t *)regs->ebx;
+        regs->eax = (uint32_t)do_fb_get((uint32_t *)args[0], (uint32_t *)args[1], (uint32_t *)args[2]);
+        break;
+      }
+      case SYS_SOCKET: case SYS_BIND: case SYS_LISTEN: case SYS_ACCEPT: case SYS_CONNECT: {
+        static const unsigned ops[] = {SC_SOCKET, SC_BIND, SC_LISTEN, SC_ACCEPT, SC_CONNECT};
+        uint32_t a[6] = {regs->ebx, regs->ecx, regs->edx};
+        regs->eax = socket_call(ops[syscall_num - SYS_SOCKET], a);
+        break;
+      }
+      case SYS_SOCKETCALL:
+        regs->eax = socket_call_user(regs->ebx, regs->ecx);
+        break;
+      case SYS_SEND_FD:
+        regs->eax = do_send_fd(regs->ebx, regs->ecx);
+        break;
+      case SYS_RECV_FD:
+        regs->eax = do_recv_fd(regs->ebx);
+        break;
+      case SYS_MEMFD_CREATE:
+        regs->eax = do_memfd_create(regs->ebx);
+        break;
+      case SYS_MMAP: {
+        struct mmap_args *args = (struct mmap_args *)regs->ebx;
+        regs->eax = -1;
+        if (current_task && paging_user_buffer(current_task->page_directory, regs->ebx, sizeof(*args), false))
+            regs->eax = (uint32_t)do_mmap(args->addr, args->length, args->prot, args->flags,
+                                          args->fd, args->offset);
+        break;
+      }
+      case SYS_MUNMAP: {
+        void *addr = (void *)regs->ebx;
+        uint32_t length = regs->ecx;
+        regs->eax = (uint32_t)do_munmap(addr, length);
+        break;
+      }
+      case SYS_CLOCK_GETTIME: {
+        int clk_id = (int)regs->ebx;
+        struct timespec *tp = (struct timespec *)regs->ecx;
+        regs->eax = (uint32_t)do_clock_gettime(clk_id, tp);
+        break;
+      }
+      case SYS_NANOSLEEP: {
+        const struct timespec *req = (const struct timespec *)regs->ebx;
+        struct timespec *rem = (struct timespec *)regs->ecx;
+        regs->eax = (uint32_t)do_nanosleep(req, rem);
+        break;
+      }
+      case SYS_WAITPID: {
+        int pid = (int)regs->ebx;
+        int *status = (int *)regs->ecx;
+        int options = (int)regs->edx;
+        task_t *me = current_task;
+        uint32_t ret = (uint32_t)do_waitpid(pid, status, options, regs);
+        if (me && me->state == TASK_WAITING) {
+            /* Blocked: ret is the new kernel esp to switch to. */
+            return ret;
+        }
+        regs->eax = ret;
+        break;
+      }
+      case SYS_FORK: {
+        regs->eax = (uint32_t)do_fork(regs);
+        break;
+      }
+      case SYS_EXECVE: {
+        const char *path = (const char *)regs->ebx;
+        char *const *argv = (char *const *)regs->ecx;
+        char *const *envp = (char *const *)regs->edx;
+        bool linux_caller = current_task && current_task->linux32.active;
+        int result = do_execve(path, argv, envp, regs);
+        regs->eax = !linux_caller && result < 0 ? -1 : result;
+        break;
+      }
+      case SYS_SIGRETURN: {
+        if (current_task && current_task->signal_delivering) {
+            struct syscall_regs *saved = &current_task->signal_saved;
+            /* Restore the frame interrupted by the signal. */
+            uint32_t saved_eax = saved->eax;
+            *regs = *saved;
+            regs->eax = saved_eax;
+            current_task->signal_delivering = false;
+        }
+        regs->eax = 0;
+        break;
+      }
     default:
             dbg_kv("syscall", "unknown", syscall_num);
             regs->eax = (uint32_t)-1;
@@ -384,10 +845,13 @@ case SYS_MOUSE_READ: {
 
 uint32_t timer_c_handler(uint32_t esp)
 {
-    if (current_task) {
-        current_task->kernel_esp = esp;
-        current_task->state = TASK_READY;
-    }
+    xhci_tick(10); /* PIT channel 0 runs at 100 Hz. */
+    procfs_tick(10);
+    net_tick();
+    serial_poll();
+    if (!current_task) return esp;
+    current_task->kernel_esp = esp;
+    current_task->state = TASK_READY;
 
     uint32_t new_esp = do_schedule();
     if (new_esp) return new_esp;
@@ -437,154 +901,181 @@ void run_shell()
   shell_loop();
 }
 
-void shell_loop(void)
+/* Print the kernel shell prompt: "Kernel:<cwd>-> " */
+static void shell_emit_prompt(void)
 {
-  static char input_buffer[SHELL_BUF_SIZE];
-  static int pos = 0;
-  static int len = 0;
-
-  if (g_shell_needs_reset) {
-    g_shell_needs_reset = 0;
-    pos = 0;
-    len = 0;
-    for (int i = 0; i < SHELL_BUF_SIZE; i++) input_buffer[i] = '\0';
     vga_set_color(COLOR_GREEN, COLOR_BLACK);
     vga_puts("Kernel:");
     vga_set_color(COLOR_LIGHT_CYAN, COLOR_BLACK);
     vga_puts(g_cwd_path);
     vga_set_color(COLOR_WHITE, COLOR_BLACK);
     vga_puts("> ");
-  }
+}
 
-  while (1)
-  {
-    char c = keyboard_buffer_pop();
-
-    if (c == 0)
-    {
-      __asm__("hlt");
-      continue;
-    }
-
-    if (c == '\n')
-    {
-      input_buffer[pos] = '\0';
-
-      vga_puts("\n");
-      if (pos > 0) {
-        if (g_history_count == 0 || strcmp(g_history[(g_history_count - 1) % MAX_HISTORY], input_buffer) != 0) {
-          if (g_history_count < MAX_HISTORY) {
-            strcpy(g_history[g_history_count], input_buffer);
+/* Append a line to the command history ring buffer. */
+static void shell_history_add(const char *line)
+{
+    if (g_history_count == 0 ||
+        strcmp(g_history[(g_history_count - 1) % MAX_HISTORY], line) != 0) {
+        if (g_history_count < MAX_HISTORY) {
+            strcpy(g_history[g_history_count], line);
             g_history_count++;
-          } else {
-            for (int i = 1; i < MAX_HISTORY; i++) {
-              strcpy(g_history[i - 1], g_history[i]);
-            }
-            strcpy(g_history[MAX_HISTORY - 1], input_buffer);
-          }
-        }
-      }
-        g_history_idx = g_history_count;
-
-      handle_command(input_buffer);
-
-      pos = 0;
-      len = 0;
-
-      vga_set_color(COLOR_GREEN, COLOR_BLACK);
-      vga_puts("Kernel:");
-      vga_set_color(COLOR_LIGHT_CYAN, COLOR_BLACK);
-      vga_puts(g_cwd_path);
-      vga_set_color(COLOR_WHITE, COLOR_BLACK);
-      vga_puts("> ");
-    }
-    else if (c == 0x11)
-    {
-      if (g_history_count > 0 && g_history_idx > 0) {
-        g_history_idx--;
-
-        for (int i = 0; i < pos; i++) {
-          vga_putc('\b'); vga_putc(' '); vga_putc('\b');
-        }
-
-        strcpy(input_buffer, g_history[g_history_idx]);
-        pos = strlen(input_buffer);
-
-        vga_puts(input_buffer);
-      }
-    }
-
-    else if (c == 0x12)
-    {
-      if (g_history_idx < g_history_count) {
-        g_history_idx++;
-
-        for (int i = 0; i < pos; i++) {
-          vga_putc('\b'); vga_putc(' '); vga_putc('\b');
-        }
-
-        if (g_history_idx == g_history_count) {
-          input_buffer[0] = '\0';
-          pos = 0;
         } else {
-          strcpy(input_buffer, g_history[g_history_idx]);
-          pos = strlen(input_buffer);
-          vga_puts(input_buffer);
+            for (int i = 1; i < MAX_HISTORY; i++) {
+                strcpy(g_history[i - 1], g_history[i]);
+            }
+            strcpy(g_history[MAX_HISTORY - 1], line);
         }
-      }
     }
-    else if (c == '\b')
-    {
-      if (pos > 0) {
-        pos--;
-        for (int i = pos; i < len - 1; i++) {
-          input_buffer[i] = input_buffer[i + 1];
-        }
-        len--;
-        vga_putc('\b');
-        for (int i = pos; i < len; i++) vga_putc(input_buffer[i]);
-        vga_putc(' ');
+}
 
-        for (int i = 0; i < (len + 1 - pos); i++) {
-          vga_putc('\b');
-        }
-      }
+/* Erase the whole input, including text to the right of the cursor. */
+static void shell_erase_input(int pos, int len)
+{
+    for (int i = 0; i < pos; i++) vga_putc(0x7F);
+    for (int i = 0; i < len; i++) vga_putc(' ');
+    for (int i = 0; i < len; i++) vga_putc(0x7F);
+}
+
+/* Navigate up through command history (Up / 0x11). */
+static void shell_handle_history_up(char *buf, int *pos, int *len)
+{
+    if (g_history_count == 0 || g_history_idx <= 0) return;
+    g_history_idx--;
+    shell_erase_input(*pos, *len);
+    strcpy(buf, g_history[g_history_idx]);
+    *pos = *len = strlen(buf);
+    vga_puts(buf);
+}
+
+/* Navigate down through command history (Down / 0x12). */
+static void shell_handle_history_down(char *buf, int *pos, int *len)
+{
+    if (g_history_idx >= g_history_count) return;
+    g_history_idx++;
+    shell_erase_input(*pos, *len);
+    if (g_history_idx == g_history_count) {
+        buf[0] = '\0';
+        *pos = *len = 0;
+    } else {
+        strcpy(buf, g_history[g_history_idx]);
+        *pos = *len = strlen(buf);
+        vga_puts(buf);
     }
-    else if (c == 0x13)
-    {
-      if (pos > 0) {
-        pos--;
+}
+
+/* Remove the character before the cursor without erasing the redrawn tail. */
+static void shell_handle_backspace(char *buf, int *pos, int *len)
+{
+    if (*pos <= 0) return;
+    (*pos)--;
+    for (int i = *pos; i < *len - 1; i++) {
+        buf[i] = buf[i + 1];
+    }
+    (*len)--;
+    buf[*len] = '\0';
+    vga_putc(0x7F);
+    for (int i = *pos; i < *len; i++) vga_putc(buf[i]);
+    vga_putc(' ');
+    for (int i = *pos; i <= *len; i++) vga_putc(0x7F);
+}
+
+/* Insert a character at the cursor position, shifting existing text right. */
+static void shell_insert_char(char *buf, int c, int *pos, int *len)
+{
+    if (*len >= SHELL_BUF_SIZE - 1) return;
+    for (int i = *len; i > *pos; i--) {
+        buf[i] = buf[i - 1];
+    }
+    buf[*pos] = (char)c;
+    (*len)++;
+    buf[*len] = '\0';
+    for (int i = *pos; i < *len; i++) {
+        vga_putc(buf[i]);
+    }
+    (*pos)++;
+    for (int i = *len; i > *pos; i--) {
         vga_putc(0x7F);
-      }
+    }
+}
+
+/*
+ * shell_loop — main kernel interactive shell.
+ *
+ * Reads characters from the keyboard buffer, builds a command line with
+ * cursor editing support, and dispatches to handle_command(). Supports
+ * history navigation via the Up and Down keys.
+ */
+void shell_loop(void)
+{
+    static char input_buffer[SHELL_BUF_SIZE];
+    static int input_pos = 0;
+    static int input_len = 0;
+
+    if (g_shell_needs_reset) {
+        g_shell_needs_reset = 0;
+        input_pos = 0;
+        input_len = 0;
+        g_history_idx = g_history_count;
+        for (int i = 0; i < SHELL_BUF_SIZE; i++) input_buffer[i] = '\0';
+        shell_emit_prompt();
     }
 
-    else if (c == 0x14)
-    {
-      if (pos < len) {
-        vga_putc(0x18);
-        pos++;
-      }
-    }
-    else
-    {
-      if (len < SHELL_BUF_SIZE - 1) {
-        for (int i = len; i > pos; i--) {
-          input_buffer[i] = input_buffer[i - 1];
-        }
-        input_buffer[pos] = c;
-        len++;
+    for (;;) {
+        fbcon_set_cursor_visible(true);
+        char c = keyboard_buffer_pop();
 
-        for (int i = pos; i < len; i++) {
-          vga_putc(input_buffer[i]);
+        if (c == 0) {
+            __asm__("hlt");
+            continue;
         }
-        pos++;
+        fbcon_set_cursor_visible(false);
 
-        for (int i = len; i > pos; i--) {
-          vga_putc('\b');
+        if (c == '\n') {
+            input_buffer[input_len] = '\0';
+            while (input_pos < input_len) {
+                vga_putc(0x18);
+                input_pos++;
+            }
+            vga_puts("\n");
+            if (input_len > 0) {
+                shell_history_add(input_buffer);
+            }
+            g_history_idx = g_history_count;
+            handle_command(input_buffer);
+
+            input_pos = 0;
+            input_len = 0;
+            input_buffer[0] = '\0';
+            shell_emit_prompt();
         }
-      }
+        else if (c == 0x11) {
+            shell_handle_history_up(input_buffer, &input_pos, &input_len);
+        }
+        else if (c == 0x12) {
+            shell_handle_history_down(input_buffer, &input_pos, &input_len);
+        }
+        else if (c == '\b' || c == 0x7F) {
+            shell_handle_backspace(input_buffer, &input_pos, &input_len);
+        }
+        else if (c == 0x13) {
+            /* Left arrow */
+            if (input_pos > 0) {
+                input_pos--;
+                vga_putc(0x7F);
+            }
+        }
+        else if (c == 0x14) {
+            /* Right arrow */
+            if (input_pos < input_len) {
+                vga_putc(0x18);
+                input_pos++;
+            }
+        }
+        else if (c >= ' ' && c <= '~') {
+            shell_insert_char(input_buffer, c, &input_pos, &input_len);
+        }
     }
-  }
 }
 
 extern void asm_switch_to_user(uint32_t entry_point, uint32_t user_stack_top);
@@ -663,8 +1154,8 @@ bool run_user_program_from_file(const char *filepath) {
     return false;
   }
 
-  uint32_t entry_point = 0;
-  if (!load_elf_program_from_inode(inode_num, page_directory, &entry_point)) {
+  struct elf_image image;
+  if (!load_elf_program_from_inode(inode_num, page_directory, &image)) {
     dbg_msg("user", "elf load failed");
     vga_set_color(COLOR_WHITE, COLOR_RED);
     vga_puts("Error: Invalid or unsupported ELF\n");
@@ -680,7 +1171,7 @@ bool run_user_program_from_file(const char *filepath) {
   /* Save kernel stack for fallback when all tasks exit */
   __asm__ __volatile__("mov %%esp, %0" : "=r"(g_user_kernel_esp));
 
-  if (task_create(entry_point, page_directory, USER_STACK_TOP) != 0) {
+  if (task_create_elf(&image, page_directory, filepath) != 0) {
       paging_destroy_user_directory(page_directory);
       vga_set_color(COLOR_WHITE, COLOR_RED);
       vga_puts("Error: Failed to create task\n");
@@ -690,6 +1181,8 @@ bool run_user_program_from_file(const char *filepath) {
 
   /* Switch to user mode by loading the task's kernel stack and iret'ing.
      When the task later exits, do_schedule returns 0 and we continue here. */
+  task_set_name(task_last_created_pid(), filepath);
+  __asm__ __volatile__("cli" ::: "memory");
   uint32_t new_esp = do_schedule();
   if (new_esp) {
       __asm__ __volatile__(
@@ -706,6 +1199,7 @@ bool run_user_program_from_file(const char *filepath) {
       __builtin_unreachable();
   }
 
+  __asm__ __volatile__("sti" ::: "memory");
   vga_set_color(COLOR_YELLOW, COLOR_BLACK);
   dbg_msg("user", "program returned");
   vga_reset_color();
@@ -713,10 +1207,19 @@ bool run_user_program_from_file(const char *filepath) {
   return true;
 }
 
+/*
+ * handle_command — parse and execute a single shell command line.
+ *
+ * Dispatches to built-in commands (help, ls, cd, clear, etc.) or loads
+ * and runs an ELF program from the filesystem. Returns immediately for
+ * synchronous commands; the kernel shell loop resumes afterward.
+ */
 void handle_command(char *cmd)
 {
+  if (cmd[0] == '\0') return;
+
   if (strcmp(cmd, "help") == 0) {
-    vga_puts("commands: help, ls, clear, cd, ./program\n");
+    vga_puts("commands: help, ls, clear, cd, ./program, shutdown, reboot\n");
     vga_puts("  - help            Show this help message\n");
     vga_puts("  - ls [path]       List directory contents\n");
     vga_puts("  - cd <path>       Change directory\n");
@@ -726,64 +1229,52 @@ void handle_command(char *cmd)
     vga_puts("  - mount <mp> <type> [src]  Mount a filesystem (e.g. ramfs)\n");
     vga_puts("  - umount <mp>     Unmount a filesystem\n");
     vga_puts("  - lsmnt           List mounted filesystems\n");
+    vga_puts("  - shutdown        Power off (alias: poweroff)\n");
+    vga_puts("  - reboot          Restart the computer\n");
+  }
+  else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "poweroff") || !strcmp(cmd, "reboot")) {
+    int result = system_power(!strcmp(cmd, "reboot") ? POWER_REBOOT : POWER_OFF);
+    vga_puts(result == -ENODEV ? "Power operation unavailable\n" : "Power operation failed\n");
   }
   else if (strcmp(cmd, "multitask") == 0) {
-      vga_puts("Demonstrating preemptive multitasking...\n");
-      vga_puts("Creating two tasks that print A and B alternatingly.\n");
+    vga_puts("Demonstrating preemptive multitasking...\n");
+    vga_puts("Creating two tasks that print A and B alternatingly.\n");
 
-      static uint8_t prog_a[64];
-      static uint8_t prog_b[64];
-      uint8_t *msg_a = (uint8_t *)"Task A: running\n";
-      uint8_t *msg_b = (uint8_t *)"Task B: running\n";
+    static uint8_t prog_a[64];
+    static uint8_t prog_b[64];
+    uint8_t *msg_a = (uint8_t *)"Task A: running\n";
+    uint8_t *msg_b = (uint8_t *)"Task B: running\n";
 
-      for (int p = 0; p < 2; p++) {
-          uint8_t *prog = (p == 0) ? prog_a : prog_b;
-          uint8_t *msg  = (p == 0) ? msg_a  : msg_b;
+    emit_prog_loop(prog_a, msg_a);
+    emit_prog_loop(prog_b, msg_b);
 
-          int i = 0;
-          /* loop: */
-          prog[i++] = 0xB8; /* mov eax, SYS_WRITE */
-          *(uint32_t*)&prog[i] = 1; i += 4;
-          prog[i++] = 0xBB; /* mov ebx, 1 (stdout) */
-          *(uint32_t*)&prog[i] = 1; i += 4;
-          prog[i++] = 0xB9; /* mov ecx, msg */
-          *(uint32_t*)&prog[i] = (uint32_t)msg; i += 4;
-          prog[i++] = 0xBA; /* mov edx, len */
-          *(uint32_t*)&prog[i] = 14; i += 4;
-          prog[i++] = 0xCD; /* int 0x80 */
-          prog[i++] = 0x80;
-          /* jmp loop */
-          prog[i++] = 0xEB; /* jmp short */
-          uint8_t jmp_ofs = (uint8_t)(-(int)(i + 1));
-          prog[i++] = jmp_ofs;
-      }
+    __asm__ __volatile__("mov %%esp, %0" : "=r"(g_user_kernel_esp));
 
-      __asm__ __volatile__("mov %%esp, %0" : "=r"(g_user_kernel_esp));
+    task_create((uint32_t)prog_a, kernel_pd, USER_STACK_TOP);
+    task_create((uint32_t)prog_b, kernel_pd, USER_STACK_TOP);
 
-      task_create((uint32_t)prog_a, kernel_pd, USER_STACK_TOP);
-      task_create((uint32_t)prog_b, kernel_pd, USER_STACK_TOP);
-
-      uint32_t new_esp = do_schedule();
-      if (new_esp) {
-          __asm__ __volatile__(
-              "mov %0, %%esp \n"
-              "pop %%gs      \n"
-              "pop %%fs      \n"
-              "pop %%es      \n"
-              "pop %%ds      \n"
-              "popa          \n"
-              "iret          \n"
-              :
-              : "r"(new_esp)
-          );
-          __builtin_unreachable();
-      }
+    uint32_t new_esp = do_schedule();
+    if (new_esp) {
+        __asm__ __volatile__(
+            "mov %0, %%esp \n"
+            "pop %%gs      \n"
+            "pop %%fs      \n"
+            "pop %%es      \n"
+            "pop %%ds      \n"
+            "popa          \n"
+            "iret          \n"
+            :
+            : "r"(new_esp)
+        );
+        __builtin_unreachable();
+    }
   }
   else if (strcmp(cmd, "test_ring3") == 0) {
     vga_puts("Switching to Ring 3...\n");
 
     static uint8_t user_program[40];
 
+    /* Build a minimal Ring-3 program: write a message, then exit. */
     user_program[0] = 0xB8;
     *(uint32_t*)&user_program[1] = SYS_WRITE;
 
@@ -818,19 +1309,16 @@ void handle_command(char *cmd)
     return;
   }
   else if (strncmp(cmd, "cd ", 3) == 0) {
-    char *path = cmd + 3;
-    vfs_cd(path);
+    vfs_cd(cmd + 3);
   }
   else if (strncmp(cmd, "cat ", 4) == 0) {
-    char *filename = cmd + 4;
-    vfs_cat(filename);
+    vfs_cat(cmd + 4);
   }
   else if (strcmp(cmd, "ls") == 0) {
     vfs_ls(&g_cwd_node);
   }
   else if (strncmp(cmd, "ls ", 3) == 0) {
     char *path = cmd + 3;
-
     vfs_node_t target;
     if (vfs_resolve_path(path, &target)) {
       if (target.type == VFS_TYPE_DIR) {
@@ -858,7 +1346,7 @@ void handle_command(char *cmd)
     char *mp = arg;
     char *fstype = NULL;
     char *src = NULL;
-    /* split by spaces */
+    /* Split arguments by spaces (mutates cmd buffer — acceptable here). */
     for (char *p = arg; *p; p++) {
         if (*p == ' ') {
             *p = '\0';
@@ -891,9 +1379,6 @@ void handle_command(char *cmd)
         vga_puts("umount: not mounted\n");
     }
   }
-  else if (cmd[0] == 0) {
-    return;
-  }
   else if (cmd[0] == '/' || strncmp(cmd, "./", 2) == 0) {
     run_user_program_from_file(cmd);
   }
@@ -906,80 +1391,88 @@ void handle_command(char *cmd)
   }
 }
 
+/*
+ * Emit a minimal infinite-loop user-mode program that repeatedly writes
+ * `msg` via SYS_WRITE (syscall 1, fd 1). The program is assembled as raw
+ * x86 machine code and runs in Ring 3 via sys_exec.
+ */
+static void emit_prog_loop(uint8_t *prog, uint8_t *msg)
+{
+    int i = 0;
+    prog[i++] = 0xB8; /* mov eax, SYS_WRITE */
+    *(uint32_t*)&prog[i] = 1; i += 4;
+    prog[i++] = 0xBB; /* mov ebx, 1 (stdout) */
+    *(uint32_t*)&prog[i] = 1; i += 4;
+    prog[i++] = 0xB9; /* mov ecx, msg */
+    *(uint32_t*)&prog[i] = (uint32_t)msg; i += 4;
+    prog[i++] = 0xBA; /* mov edx, len */
+    *(uint32_t*)&prog[i] = 14; i += 4;
+    prog[i++] = 0xCD; /* int 0x80 */
+    prog[i++] = 0x80;
+    /* jmp short loop (backward jump to byte 0) */
+    prog[i++] = 0xEB;
+    uint8_t jmp_ofs = (uint8_t)(-(int)(i + 1));
+    prog[i++] = jmp_ofs;
+}
+
+/*
+ * kmain — kernel entry point (called from boot.s after GDT/IDT are set up).
+ *
+ * Initializes all subsystems in order: ATA disk, GDT (already done by boot),
+ * IDT, memory manager, framebuffer, ext2 filesystem, VFS, TTY, mouse, and
+ * finally launches the init program specified via the Multiboot cmdline
+ * (default: ./desktop.elf). After init exits, drops into the kernel shell.
+ */
 void kmain(uint32_t mb_magic, uint32_t mb_info_addr) {
    serial_init();
+    dmesg_init();
+    console_init();
+    if (mb_magic != 0x2BADB002u) mb_info_addr = 0;
+    int early_gop = init_early_gop_console(mb_info_addr);
+    if (!early_gop) clear_screen();
     dbg_msg("boot", "kmain entry");
     dbg_kv("boot", "mb_magic", mb_magic);
     dbg_kv("boot", "mb_info", mb_info_addr);
-    *(uint16_t*)0xB8000 = 0x4F41;
-    if (!ata_init()) {
-        dbg_msg("ata", "no ATA device, continuing without disk");
-    }
     g_mb_info_addr = mb_info_addr;
     parse_init_cmdline(mb_info_addr);
-  clear_screen();
   gdt_init();
+  task_fp_init();
   dbg_msg("boot", "gdt initialized");
   idt_init();
   dbg_msg("boot", "idt initialized");
   memory_init(mb_magic, mb_info_addr);
+  apic_prepare_pic_mode();
+  acpi_init();
   dbg_msg("boot", "kernel booting");
 
-  struct multiboot_info *mb = (struct multiboot_info *)mb_info_addr;
-  dbg_kv("fb", "mb_flags", mb->flags);
-  int fb_ok = 0;
-  if (mb->flags & (1 << 12)) {
-      dbg_kv("fb", "GRUB fb_addr", (uint32_t)mb->framebuffer_addr);
-      dbg_kv("fb", "GRUB fb_type", mb->framebuffer_type);
-      dbg_kv("fb", "GRUB fb_bpp", mb->framebuffer_bpp);
-  }
-  if (mb->flags & (1 << 12) && mb->framebuffer_type != 2 &&
-      mb->framebuffer_addr != 0xB8000 && mb->framebuffer_bpp == 32) {
-      uint64_t fb_addr = mb->framebuffer_addr;
-      uint32_t fb_pitch = mb->framebuffer_pitch;
-      uint32_t fb_width = mb->framebuffer_width;
-      uint32_t fb_height = mb->framebuffer_height;
-      uint8_t  fb_bpp = mb->framebuffer_bpp;
-
-      dbg_msg("fb", "framebuffer available from GRUB");
-      dbg_kv("fb", "addr", (uint32_t)fb_addr);
-      dbg_kv("fb", "width", fb_width);
-      dbg_kv("fb", "height", fb_height);
-      dbg_kv("fb", "pitch", fb_pitch);
-      dbg_kv("fb", "bpp", fb_bpp);
-
-      uint32_t fb_size = fb_pitch * fb_height;
-      uint32_t fb_start = (uint32_t)fb_addr & 0xFFFFF000;
-      uint32_t fb_end = ((uint32_t)fb_addr + fb_size + 0xFFF) & 0xFFFFF000;
-      for (uint32_t vaddr = fb_start; vaddr < fb_end; vaddr += 0x1000) {
-          page_map(kernel_pd, vaddr, vaddr, PAGE_WRITE);
-      }
-      paging_switch_directory(kernel_pd);
-
-      fb_init(fb_addr, fb_width, fb_height, fb_pitch, fb_bpp);
-      fb_ok = 1;
-  }
+  /* memory_init preserved the validated GOP mapping and console. */
+  int fb_ok = early_gop;
 
   if (!fb_ok) {
       dbg_msg("fb", "GRUB framebuffer not available, trying Bochs VBE");
       if (bochs_vbe_init_fb() == 0) {
+          fbcon_init();
+          clear_screen();
           fb_ok = 1;
       }
   }
 
   if (fb_ok) {
-      fb_draw_color_bars();
-      dbg_msg("fb", "color bars drawn");
-      /* Switch the console from VGA text to the framebuffer */
-      extern void fbcon_init(void);
-      fbcon_init();
-      clear_screen();   /* repaint console background on fb */
+      dbg_msg("fb", "framebuffer console active");
   } else {
       dbg_msg("fb", "no framebuffer, using VGA text mode");
   }
 
   __attribute__((aligned(8))) static uint8_t sb_buffer[1024];
   __attribute__((aligned(8))) static uint8_t gdt_buffer[4096];
+
+  /* Route drives 0/1 through AHCI when a SATA controller is present.
+   * Must run after memory_init() (PCI enumeration kmallocs) and before
+   * the ext2 probe below. */
+  if (!disk_boot_module_init(mb_magic, mb_info_addr)) {
+      if (!ata_init()) dbg_msg("ata", "no legacy ATA device");
+      disk_ahci_init();
+  }
 
   probe_ext2_partition();
   disk_read(ext2_start_lba + 2, sb_buffer, 2);
@@ -1031,16 +1524,16 @@ void kmain(uint32_t mb_magic, uint32_t mb_info_addr) {
   tty_init();
   dbg_msg("tty", "tty initialized");
 
-  while (inb(0x64) & 0x02);
-  outb(0x60, 0xF4);
-  while (!(inb(0x64) & 0x01));
-  inb(0x60);
-  while (inb(0x64) & 0x01) inb(0x60);
-
+  keyboard_init();
   mouse_init();
+  xhci_init();
+  net_init(network_dhcp);
 
   dbg_msg("boot", "interrupts enabled");
   __asm__ __volatile__("sti");
+  /* Boot complete: clear the screen and stop echoing kernel logs to it.
+   * Everything stays in the ring buffer for dmesg. */
+  boot_clear_log();
   extern void auto_enter_user_mode(void);
   auto_enter_user_mode();
 

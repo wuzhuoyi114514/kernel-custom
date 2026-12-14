@@ -7,6 +7,36 @@
 #include "vga.h"
 #include "mouse.h"
 
+int wm_blit(const uint32_t *pixels, uint32_t left, uint32_t top, uint32_t width, uint32_t height) {
+    if (!fb_is_ready() || left >= fb_get_width() || top >= fb_get_height() ||
+        width > fb_get_width() - left || height > fb_get_height() - top ||
+        fb_get_pitch() / 4 < fb_get_width()) return -1;
+    fbcon_invalidate();
+    bool swap = fb_native_color(0xff) != 0xff;
+    for (uint32_t row = 0; row < height; row++) {
+        uint32_t *dst = (uint32_t *)(fb_get_base() + (top + row) * fb_get_pitch()) + left;
+        if (swap) {
+            for (uint32_t col = 0; col < width; col++) dst[col] = fb_native_color(pixels[col]);
+        } else {
+            const uint32_t *src = pixels;
+            uint32_t count = width;
+            __asm__ volatile("cld; rep movsl" : "+D"(dst), "+S"(src), "+c"(count) :: "memory");
+        }
+        pixels += width;
+    }
+    return 0;
+}
+
+int wm_event(struct mouse_event *event, bool wait) {
+    for (;;) {
+        int key = (uint8_t)keyboard_buffer_pop();
+        if (key) return key;
+        if (mouse_event_pop(event) == 0) return 0;
+        if (!wait) return -1;
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
+    }
+}
+
 static struct {
     struct window windows[WM_MAX_WINDOWS];
     int count;
@@ -41,6 +71,7 @@ bool wm_active(void) { return wm.active; }
 void wm_set_fb_mode(bool on) {
     wm.active = on;
     if (on) {
+        fbcon_invalidate();
         uint32_t bg = wm.bg_color;
         for (int i = 0; i < wm.fb_w * wm.fb_h; i++)
             wm.fb[i] = bg;
@@ -245,6 +276,7 @@ static void wm_draw_cursor(void) {
 
 void wm_composite(void) {
     if (!wm.active) return;
+    fbcon_invalidate();
     uint32_t bg = wm.bg_color;
     for (int i = 0; i < wm.fb_w * wm.fb_h; i++)
         wm.fb[i] = bg;

@@ -12,6 +12,12 @@
 
 #define ELF32_PT_LOAD 1
 
+struct elf_image {
+    uint32_t entry, phdr, phnum, brk;
+    uint32_t program_entry, interp_base;  /* AT_ENTRY and AT_BASE */
+    bool linux_abi;
+};
+
 struct elf32_ehdr {
     unsigned char e_ident[16];
     uint16_t e_type;

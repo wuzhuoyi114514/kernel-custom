@@ -67,6 +67,7 @@ extern void syscall_handler_asm(void);
 extern void page_fault_handler_asm(void);
 extern void timer_handler_asm(void);
 extern void isr_0(void);
+extern void isr_6(void);
 extern void isr_7(void);
 extern void isr_8(void);
 extern void isr_10(void);
@@ -111,6 +112,7 @@ void idt_init() {
 
     // CPU 异常处理器
     idt_set_gate(0x00, (unsigned int)isr_0,  0x08, 0x8E);  // #DE
+    idt_set_gate(0x06, (unsigned int)isr_6,  0x08, 0x8E);  // #UD
     idt_set_gate(0x07, (unsigned int)isr_7,  0x08, 0x8E);  // #NM
     idt_set_gate(0x08, (unsigned int)isr_8,  0x08, 0x8E);  // #DF
     idt_set_gate(0x0A, (unsigned int)isr_10, 0x08, 0x8E);  // #TS

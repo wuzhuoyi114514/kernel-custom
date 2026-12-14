@@ -24,6 +24,8 @@ struct window {
 };
 
 int  wm_init(void);
+int  wm_blit(const uint32_t *pixels, uint32_t left, uint32_t top, uint32_t width, uint32_t height);
+int  wm_event(struct mouse_event *event, bool wait);
 int  wm_create(int x, int y, int w, int h, const char *title);
 void wm_destroy(int id);
 void wm_focus(int id);

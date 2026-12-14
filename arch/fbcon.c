@@ -129,6 +129,49 @@ static int g_col = 0;
 static int g_row = 0;
 static uint8_t g_fg = COLOR_WHITE;
 static uint8_t g_bg = COLOR_BLACK;
+/* The input reader owns visibility. Keeping the caret hidden between reads
+ * lets desktop/framebuffer programs draw without a text cursor overlay. Save
+ * native framebuffer pixels so moving over an existing glyph is lossless,
+ * including on GOP framebuffers with RGB byte order. */
+#define CURSOR_HEIGHT 2
+static bool g_cursor_visible;
+static bool g_cursor_drawn;
+static int g_cursor_x, g_cursor_y;
+static uint32_t g_cursor_pixels[CURSOR_HEIGHT][FBCON_FONT_W];
+
+/* Text state lives in ordinary RAM, including during early boot before the
+ * allocator exists. A ring rotates rows without reading slow device memory.
+ * The second grid remembers what is already displayed, so scrolling repeated
+ * or blank cells does not rewrite the whole framebuffer. Larger modes retain
+ * the direct pixel path. This covers text modes through 4096 x 2048. */
+#define TEXT_MAX_COLS 512
+#define TEXT_MAX_ROWS 256
+static uint16_t g_cells[TEXT_MAX_ROWS][TEXT_MAX_COLS];
+static uint16_t g_displayed[TEXT_MAX_ROWS][TEXT_MAX_COLS];
+static uint8_t g_edge[TEXT_MAX_ROWS], g_displayed_edge[TEXT_MAX_ROWS];
+static unsigned g_top;
+static bool g_shadow, g_dirty;
+static unsigned g_dirty_left, g_dirty_right, g_dirty_top, g_dirty_bottom;
+static void fbcon_hide_cursor(void);
+
+static void mark_dirty(unsigned left, unsigned top, unsigned right, unsigned bottom) {
+    if (!g_dirty) {
+        g_dirty_left = left; g_dirty_right = right;
+        g_dirty_top = top; g_dirty_bottom = bottom;
+    } else {
+        if (left < g_dirty_left) g_dirty_left = left;
+        if (right > g_dirty_right) g_dirty_right = right;
+        if (top < g_dirty_top) g_dirty_top = top;
+        if (bottom > g_dirty_bottom) g_dirty_bottom = bottom;
+    }
+    g_dirty = true;
+}
+
+void fbcon_invalidate(void) {
+    fbcon_hide_cursor();
+    g_shadow = false;
+    g_dirty = false;
+}
 
 static int fbcon_cols(void) {
     return g_fb_ready ? (int)(fb_get_width() / FBCON_FONT_W) : 80;
@@ -137,11 +180,24 @@ static int fbcon_rows(void) {
     return g_fb_ready ? (int)(fb_get_height() / FBCON_FONT_H) : 25;
 }
 
+static void fbcon_hide_cursor(void) {
+    if (!g_cursor_drawn) return;
+    uint8_t *base = fb_get_base();
+    uint32_t pitch = fb_get_pitch();
+    for (int y = 0; y < CURSOR_HEIGHT; y++) {
+        uint32_t *row = (uint32_t *)(base + (g_cursor_y + y) * pitch);
+        for (int x = 0; x < FBCON_FONT_W; x++)
+            row[g_cursor_x + x] = g_cursor_pixels[y][x];
+    }
+    g_cursor_drawn = false;
+}
+
 /* Draw one glyph cell at (col,row) */
-static void fbcon_draw_cell(int col, int row, char c) {
+static void fbcon_render_cell(int col, int row, uint16_t cell) {
     if (!g_fb_ready) return;
-    uint32_t fg = g_vga_rgb[g_fg & 0xF];
-    uint32_t bg = g_vga_rgb[g_bg & 0xF];
+    uint32_t fg = fb_native_color(g_vga_rgb[(cell >> 8) & 0xF]);
+    uint32_t bg = fb_native_color(g_vga_rgb[cell >> 12]);
+    char c = (char)(cell & 255u);
     int px0 = col * FBCON_FONT_W;
     int py0 = row * FBCON_FONT_H;
     const uint8_t *glyph = (c >= 0x20 && c <= 0x7E) ? g_font[c - 0x20]
@@ -149,11 +205,55 @@ static void fbcon_draw_cell(int col, int row, char c) {
 
     for (int y = 0; y < FBCON_FONT_H; y++) {
         uint8_t line = glyph[y];
+        volatile uint32_t *pixels = (volatile uint32_t *)(fb_get_base() +
+                                    (py0 + y) * fb_get_pitch()) + px0;
         for (int x = 0; x < FBCON_FONT_W; x++) {
-            uint32_t color = (line & (0x80 >> x)) ? fg : bg;
-            fb_putpixel(px0 + x, py0 + y, color);
+            pixels[x] = (line & (0x80 >> x)) ? fg : bg;
         }
     }
+}
+
+static uint16_t make_cell(char c) {
+    return (uint8_t)c | ((uint16_t)(g_fg & 15u) << 8) |
+           ((uint16_t)(g_bg & 15u) << 12);
+}
+
+static void fbcon_draw_cell(int col, int row, char c) {
+    uint16_t cell = make_cell(c);
+    if (g_shadow) {
+        g_cells[(g_top + (unsigned)row) % (unsigned)fbcon_rows()][col] = cell;
+        mark_dirty((unsigned)col, (unsigned)row, (unsigned)col + 1u, (unsigned)row + 1u);
+    } else {
+        fbcon_render_cell(col, row, cell);
+    }
+}
+
+static void fill_rows(int start, int height, uint32_t left, uint32_t right, uint8_t bg) {
+    uint32_t color = fb_native_color(g_vga_rgb[bg & 15u]);
+    for (int y = start; y < start + height; y++) {
+        volatile uint32_t *row = (volatile uint32_t *)(fb_get_base() + y * fb_get_pitch());
+        for (uint32_t x = left; x < right; x++) row[x] = color;
+    }
+}
+
+static void fbcon_flush(void) {
+    if (!g_shadow || !g_dirty) return;
+    unsigned rows = (unsigned)fbcon_rows(), cols = (unsigned)fbcon_cols();
+    for (unsigned row = g_dirty_top; row < g_dirty_bottom; row++) {
+        unsigned source = (g_top + row) % rows;
+        for (unsigned col = g_dirty_left; col < g_dirty_right; col++) {
+            uint16_t cell = g_cells[source][col];
+            if (cell == g_displayed[row][col]) continue;
+            fbcon_render_cell((int)col, (int)row, cell);
+            g_displayed[row][col] = cell;
+        }
+        if (g_edge[source] != g_displayed_edge[row]) {
+            fill_rows((int)row * FBCON_FONT_H, FBCON_FONT_H,
+                      cols * FBCON_FONT_W, fb_get_width(), g_edge[source]);
+            g_displayed_edge[row] = g_edge[source];
+        }
+    }
+    g_dirty = false;
 }
 
 static void fbcon_scroll(void) {
@@ -163,24 +263,24 @@ static void fbcon_scroll(void) {
     uint8_t *base = fb_get_base();
     uint32_t pitch = fb_get_pitch();
     uint32_t width = fb_get_width();
+    if (g_shadow) {
+        unsigned bottom = g_top;
+        g_top = (g_top + 1u) % (unsigned)rows;
+        for (int col = 0; col < fbcon_cols(); col++)
+            g_cells[bottom][col] = make_cell(' ');
+        g_edge[bottom] = g_bg & 15u;
+        mark_dirty(0, 0, (unsigned)fbcon_cols(), (unsigned)rows);
+        return;
+    }
     /* Move every row up by one line of glyphs */
-    for (int r = 1; r < rows; r++) {
-        int dst_y = r * h;
-        int src_y = (r - 1) * h;
-        for (int y = 0; y < h; y++) {
-            uint8_t *d = base + (dst_y + y) * pitch;
-            uint8_t *s = base + (src_y + y) * pitch;
-            memcpy(d, s, width * 4);
-        }
+    for (int y = 0; y < (rows - 1) * h; y++) {
+        volatile uint32_t *d = (volatile uint32_t *)(base + y * pitch);
+        volatile uint32_t *s = (volatile uint32_t *)(base + (y + h) * pitch);
+        for (uint32_t x = 0; x < width; x++) d[x] = s[x];
     }
     /* Clear the bottom row */
     int last = (rows - 1) * h;
-    uint32_t bg = g_vga_rgb[g_bg & 0xF];
-    for (int y = 0; y < h; y++) {
-        uint32_t *d = (uint32_t *)(base + (last + y) * pitch);
-        for (uint32_t x = 0; x < width; x++)
-            d[x] = bg;
-    }
+    fill_rows(last, h, 0, width, g_bg);
 }
 
 void fbcon_init(void) {
@@ -188,35 +288,73 @@ void fbcon_init(void) {
     g_row = 0;
     g_fg = COLOR_WHITE;
     g_bg = COLOR_BLACK;
+    g_cursor_visible = false;
+    g_cursor_drawn = false;
+    g_shadow = g_dirty = false;
+    g_top = 0;
 }
 
 void fbcon_clear(void) {
+    fbcon_hide_cursor();
     if (g_fb_ready) {
-        uint32_t bg = g_vga_rgb[g_bg & 0xF];
-        for (uint32_t i = 0; i < fb_get_height(); i++)
-            for (uint32_t j = 0; j < fb_get_width(); j++)
-                fb_putpixel(j, i, bg);
+        fill_rows(0, (int)fb_get_height(), 0, fb_get_width(), g_bg);
+    }
+    g_top = 0;
+    g_dirty = false;
+    unsigned cols = (unsigned)fbcon_cols(), rows = (unsigned)fbcon_rows();
+    g_shadow = g_fb_ready && cols && rows && cols <= TEXT_MAX_COLS && rows <= TEXT_MAX_ROWS;
+    if (g_shadow) {
+        uint16_t blank = make_cell(' ');
+        for (unsigned row = 0; row < rows; row++) {
+            for (unsigned col = 0; col < cols; col++)
+                g_cells[row][col] = g_displayed[row][col] = blank;
+            g_edge[row] = g_displayed_edge[row] = g_bg & 15u;
+        }
     }
     g_col = 0;
     g_row = 0;
+    fbcon_update_cursor();
 }
 
 void fbcon_set_color(uint8_t fg, uint8_t bg) {
     g_fg = fg;
     g_bg = bg;
+    fbcon_update_cursor();
 }
 
 void fbcon_reset_color(void) {
     g_fg = COLOR_WHITE;
     g_bg = COLOR_BLACK;
+    fbcon_update_cursor();
 }
 
 void fbcon_update_cursor(void) {
-    /* framebuffer console has no hardware cursor */
+    fbcon_hide_cursor();
+    fbcon_flush();
+    if (!g_cursor_visible || !g_fb_ready ||
+        fbcon_cols() == 0 || fbcon_rows() == 0) return;
+    g_cursor_x = g_col * FBCON_FONT_W;
+    g_cursor_y = (g_row + 1) * FBCON_FONT_H - CURSOR_HEIGHT;
+    uint8_t *base = fb_get_base();
+    uint32_t pitch = fb_get_pitch();
+    uint32_t fg = fb_native_color(g_vga_rgb[g_fg & 0xF]);
+    for (int y = 0; y < CURSOR_HEIGHT; y++) {
+        uint32_t *row = (uint32_t *)(base + (g_cursor_y + y) * pitch);
+        for (int x = 0; x < FBCON_FONT_W; x++) {
+            g_cursor_pixels[y][x] = row[g_cursor_x + x];
+            row[g_cursor_x + x] = fg;
+        }
+    }
+    g_cursor_drawn = true;
 }
 
-void fbcon_putc(char c) {
-    if (!g_fb_ready) return;
+void fbcon_set_cursor_visible(bool visible) {
+    g_cursor_visible = visible;
+    fbcon_update_cursor();
+}
+
+static void fbcon_process_char(char c) {
+    if (!g_fb_ready || fbcon_cols() == 0 || fbcon_rows() == 0) return;
 
     if (c == '\n') {
         g_col = 0;
@@ -251,9 +389,20 @@ void fbcon_putc(char c) {
     }
 }
 
+void fbcon_write(const char *s, uint32_t length) {
+    if (!s || !length || !g_fb_ready) return;
+    fbcon_hide_cursor();
+    for (uint32_t i = 0; i < length; i++) fbcon_process_char(s[i]);
+    fbcon_update_cursor();
+}
+
+void fbcon_putc(char c) {
+    fbcon_write(&c, 1);
+}
+
 void fbcon_puts(const char *s) {
     if (!g_fb_ready) return;
-    while (*s) fbcon_putc(*s++);
+    fbcon_write(s, (uint32_t)strlen(s));
 }
 
 void fbcon_print_hex(uint32_t val) {

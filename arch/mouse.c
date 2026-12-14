@@ -1,6 +1,7 @@
 #include "mouse.h"
 #include "io.h"
 #include "debug.h"
+#include "usb.h"
 
 static struct {
     uint8_t packet[3];
@@ -10,42 +11,34 @@ static struct {
     int initialized;
 } mouse;
 
-static inline void mouse_wait_write(void) {
-    while (inb(0x64) & 0x02);
+static int mouse_wait(uint8_t mask, uint8_t value) {
+    for (uint32_t i = 0; i < 100000; i++) {
+        uint8_t status = inb(0x64);
+        if (status == 0xFF) return 0;
+        if ((status & mask) == value) return 1;
+        __asm__ __volatile__("pause");
+    }
+    return 0;
 }
 
-static inline void mouse_wait_read(void) {
-    while (!(inb(0x64) & 0x01));
-}
-
-static inline uint8_t mouse_read_data(void) {
-    mouse_wait_read();
-    return inb(0x60);
-}
-
-static void mouse_write_cmd(uint8_t cmd) {
-    mouse_wait_write();
+static int mouse_command(uint8_t cmd) {
+    if (!mouse_wait(2, 0)) return 0;
     outb(0x64, 0xD4);
-    mouse_wait_write();
+    if (!mouse_wait(2, 0)) return 0;
     outb(0x60, cmd);
+    if (!mouse_wait(1, 1)) return 0;
+    return inb(0x60) == 0xFA;
 }
 
-static uint8_t mouse_read_ack(void) {
-    return mouse_read_data();
-}
-
-static void mouse_push_event(int dx, int dy, uint8_t buttons) {
+static void mouse_push_event(int dx, int dy, int wheel, uint8_t buttons) {
     int next = (mouse.head + 1) % MOUSE_BUF_SIZE;
     if (next != mouse.tail) {
         mouse.events[mouse.head].dx = dx;
         mouse.events[mouse.head].dy = dy;
         mouse.events[mouse.head].buttons = buttons;
+        mouse.events[mouse.head].wheel = wheel < -127 ? -127 : wheel > 127 ? 127 : wheel;
         mouse.head = next;
     }
-}
-
-static void mouse_flush(void) {
-    while (inb(0x64) & 0x01) inb(0x60);
 }
 
 void mouse_init(void) {
@@ -53,44 +46,29 @@ void mouse_init(void) {
     mouse.head = mouse.tail = 0;
     mouse.initialized = 0;
 
-    mouse_flush();
-
-    mouse_wait_write();
+    if (!mouse_wait(2, 0)) goto absent;
+    for (uint32_t i = 0; i < 256 && (inb(0x64) & 1); i++) inb(0x60);
     outb(0x64, 0xA8);
-
-    mouse_wait_write();
+    if (!mouse_wait(2, 0)) goto absent;
     outb(0x64, 0x20);
-    uint8_t status = mouse_read_data();
-    status |= 0x02;
-    status |= 0x01;
-    mouse_wait_write();
+    if (!mouse_wait(1, 1)) goto absent;
+    uint8_t config = inb(0x60);
+    if (!mouse_wait(2, 0)) goto absent;
     outb(0x64, 0x60);
-    mouse_wait_write();
-    outb(0x60, status);
+    if (!mouse_wait(2, 0)) goto absent;
+    outb(0x60, (config | 3u) & ~0x20u);
 
-    mouse_write_cmd(0xF6);
-    if (mouse_read_ack() != 0xFA) {
-        dbg_msg("mouse", "set defaults failed");
-        return;
-    }
-
-    mouse_write_cmd(0xE8);
-    if (mouse_read_ack() != 0xFA) return;
-    mouse_wait_write();
-    outb(0x60, 2);
-    if (mouse_read_data() != 0xFA) return;
-
-    mouse_write_cmd(0xF4);
-    if (mouse_read_ack() != 0xFA) {
-        dbg_msg("mouse", "enable failed");
-        return;
-    }
-
+    if (!mouse_command(0xF6) || !mouse_command(0xE8) ||
+        !mouse_command(2) || !mouse_command(0xF4)) goto absent;
     mouse.initialized = 1;
     dbg_msg("mouse", "initialized");
+    return;
+absent:
+    dbg_msg("mouse", "PS/2 unavailable, continuing boot");
 }
 
 int mouse_event_pop(struct mouse_event *ev) {
+    xhci_poll();
     if (mouse.head == mouse.tail)
         return -1;
     *ev = mouse.events[mouse.tail];
@@ -98,10 +76,24 @@ int mouse_event_pop(struct mouse_event *ev) {
     return 0;
 }
 
+/* Allow USB HID devices to inject mouse deltas into the same event queue. */
+void mouse_feed_event(int dx, int dy, uint8_t buttons) {
+    mouse_push_event(dx, dy, 0, buttons);
+}
+
+void mouse_feed_event_ex(int dx, int dy, int wheel, uint8_t buttons) {
+    mouse_push_event(dx, dy, wheel, buttons);
+}
+
 void mouse_handler(void) {
     uint8_t status = inb(0x64);
-    if (!(status & 0x20)) return;
+    if ((status & 0x21) != 0x21) return;
     uint8_t data = inb(0x60);
+
+    if (status & 0xC0) { /* parity error or receive timeout */
+        mouse.stage = 0;
+        return;
+    }
 
     if (!mouse.initialized) return;
 
@@ -116,10 +108,14 @@ void mouse_handler(void) {
         mouse.packet[2] = data;
         mouse.stage = 0;
 
-        int dx = (int)(int8_t)mouse.packet[1];
-        int dy = -(int)(int8_t)mouse.packet[2];
+        /* PS/2 movement is signed nine-bit, with each sign in byte 0.
+         * USB HID's int8_t encoding cannot be used for these two bytes. */
+        int dx = (int)mouse.packet[1] - ((mouse.packet[0] & 0x10u) ? 256 : 0);
+        int dy = -((int)mouse.packet[2] - ((mouse.packet[0] & 0x20u) ? 256 : 0));
         uint8_t btns = mouse.packet[0] & 0x07;
+        /* Overflow makes displacement unusable; still deliver button changes. */
+        if (mouse.packet[0] & 0xC0) dx = dy = 0;
 
-        mouse_push_event(dx, dy, btns);
+        mouse_push_event(dx, dy, 0, btns);
     }
 }

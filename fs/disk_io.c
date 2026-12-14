@@ -1,8 +1,12 @@
 #include <stdint.h>
+#include <stdbool.h>
 #include "../include/ext2.h"
 #include "../include/debug.h"
 #include "../include/disk.h"
 #include "../include/fs_runtime.h"
+
+bool bc_read_block(uint32_t block_id, uint8_t *buf);
+bool bc_write_block(uint32_t block_id, const uint8_t *buf);
 
 uint32_t g_block_size = 1024;
 uint32_t g_inode_size = 128;
@@ -34,31 +38,61 @@ struct mbr_sector {
  
 
 // ==================== 【核心新增 2】: 动态探测分区函数 ====================
+/*
+ * Scan the ATA drives for an ext2 filesystem and remember which one holds
+ * the root. The UEFI setup attaches the FAT ESP as drive 0 and a.img as
+ * drive 1, while the BIOS setup has ext2 on drive 0 — probing both keeps
+ * either path working. On success g_root_drive/ext2_start_lba are set and
+ * the function returns; otherwise the legacy defaults are kept.
+ */
 void probe_ext2_partition(void) {
     uint8_t mbr_buffer[512];
+    uint8_t sb_buffer[1024];
 
-    // 读取磁盘第一个物理扇区 (LBA 0)
-    if (!disk_read(0, mbr_buffer, 1)) {
-        dbg_msg("fs", "no disk readable, defaulting to raw lba 0");
-        ext2_start_lba = 0;
-        return;
-    }
-    struct mbr_sector *mbr = (struct mbr_sector *)mbr_buffer;
+    /* The firmware-loaded image makes a USB-only boot independent of a
+     * native USB storage driver and avoids touching an internal disk. */
+    const uint32_t drives[] = {DISK_BOOT_DRIVE, 0, 1};
+    for (uint32_t index = 0; index < sizeof(drives) / sizeof(drives[0]); index++) {
+        uint32_t drive = drives[index];
+        if (!disk_drive_present(drive)) {
+            dbg_kv("fs", "drive absent", drive);
+            continue;
+        }
 
-    // 如果 MBR 签名有效，就去遍历分区表
-    if (mbr->signature == 0xAA55) {
-        for (int i = 0; i < 4; i++) {
-            if (mbr->partitions[i].partition_type == 0x83) {
-                ext2_start_lba = mbr->partitions[i].start_lba;
+        // 读取该磁盘第一个物理扇区 (LBA 0)
+        uint32_t lba = 0;
+        if (disk_read_ex(drive, 0, mbr_buffer, 1)) {
+            struct mbr_sector *mbr = (struct mbr_sector *)mbr_buffer;
+
+            // 如果 MBR 签名有效，就去遍历分区表
+            if (mbr->signature == 0xAA55) {
+                for (int i = 0; i < 4; i++) {
+                    if (mbr->partitions[i].partition_type == 0x83) {
+                        lba = mbr->partitions[i].start_lba;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 超级块位于字节偏移 1024 处 = LBA lba+2，验证 ext2 魔数
+        if (disk_read_ex(drive, lba + 2, sb_buffer, 2)) {
+            struct ext2_superblock *sb = (struct ext2_superblock *)sb_buffer;
+            if (sb->s_magic == 0xEF53) {
+                g_root_drive = drive;
+                ext2_start_lba = lba;
+                dbg_kv("fs", "ext2 found on drive", drive);
                 dbg_kv("fs", "ext2_start_lba", ext2_start_lba);
                 return;
             }
         }
+        dbg_kv("fs", "no ext2 on drive", drive);
     }
 
-    // 降级处理：没找到或者没分区表，说明是裸镜像，起始 LBA 保持为 0
+    // 降级处理：没找到 ext2，保持裸镜像默认值（根将回退到 ramfs）
+    g_root_drive = 0;
     ext2_start_lba = 0;
-    dbg_msg("fs", "no partition table, defaulting to raw lba 0");
+    dbg_msg("fs", "no ext2 found on any drive, defaulting to raw lba 0");
 }
 
 /**
@@ -86,6 +120,8 @@ void fs_init(struct ext2_superblock *sb) {
  * 块读取接口
  * block_id: 逻辑块号
  * buffer:   目标缓冲区
+ *
+ * All reads go through the buffer cache (see fs/buffer.c).
  */
 void read_fs_block(uint32_t block_id, uint8_t *buf)
 {
@@ -94,10 +130,30 @@ void read_fs_block(uint32_t block_id, uint8_t *buf)
         dbg_hex("fs", block_id);
         while(1); 
     }
-    uint32_t sectors = g_block_size / 512;
-    uint32_t lba = block_id * sectors;
 
-    // ==================== 【核心修改 3】：全面解开硬编码 ====================
-    // 不管 Ext2 内部怎么算 LBA，丢给底层磁盘驱动时，强制叠加上分区的起始绝对 LBA！
-    disk_read(ext2_start_lba + lba, buf, sectors);
+    if (!bc_read_block(block_id, buf)) {
+        dbg_msg("fs", "block read failed");
+        while(1);
+    }
+}
+
+/**
+ * 块写入接口
+ * block_id: 逻辑块号
+ * buffer:   源缓冲区
+ *
+ * Writes go through the buffer cache (write-back) and are flushed to the
+ * disk by buffer_sync().
+ */
+void write_fs_block(uint32_t block_id, const uint8_t *buf)
+{
+    if (block_id > 0x100000) {
+        dbg_msg("fs", "invalid block id");
+        dbg_hex("fs", block_id);
+        while(1);
+    }
+
+    if (!bc_write_block(block_id, buf)) {
+        dbg_msg("fs", "block write failed");
+    }
 }

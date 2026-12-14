@@ -2,8 +2,14 @@
 #define EXT2_H
 #define EXT2_S_IFMT     0xF000  // 文件类型掩码
 #define EXT2_S_IFDIR    0x4000  // 目录类型
+#define EXT2_S_IFREG    0x8000  // 常规文件类型
+
+#define EXT2_FT_UNKNOWN  0
+#define EXT2_FT_REG_FILE 1
+#define EXT2_FT_DIR      2
 
 #include <stdint.h>
+#include <vfs.h>
 
 struct ext2_superblock {
     uint32_t s_inodes_count;      /* Inodes count */
@@ -90,4 +96,12 @@ struct ext2_group_desc; // 前置声明
 struct ext2_inode;      // 前置声明
                         
 void read_inode(uint32_t inode_num,  struct ext2_superblock *sb, struct ext2_group_desc *gdt, struct ext2_inode *out_inode);
+bool ext2_vfs_readdir(vfs_node_t *node, uint32_t *cookie, struct dirent *out);
+
+/* Write support (fs/ext2_write.c) */
+uint32_t ext2_create(uint32_t parent_inode_num, const char *name);
+uint32_t ext2_mkdir(uint32_t parent_inode_num, const char *name);
+bool ext2_write_file(uint32_t inode_num, uint32_t offset, uint32_t size,
+                     const uint8_t *buffer);
+bool ext2_truncate(uint32_t inode_num);
 #endif
