@@ -3,9 +3,11 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "fbcon.h"
 #include "fb.h"
+#include "panic.h"
 #include "vga.h"
 
 #define WIDTH (4 * FBCON_FONT_W + 3)
@@ -14,6 +16,8 @@
 #define SENTINEL 0xDECAFBADu
 static uint32_t pixels[HEIGHT][STRIDE];
 static uint32_t snapshot[HEIGHT][STRIDE];
+static uint8_t *base = (uint8_t *)pixels;
+static uint32_t pitch = sizeof(pixels[0]);
 static uint32_t screen_width = WIDTH, screen_height = HEIGHT;
 static bool red_first;
 static unsigned color_conversions;
@@ -21,8 +25,8 @@ bool g_fb_ready;
 
 uint32_t fb_get_width(void) { return screen_width; }
 uint32_t fb_get_height(void) { return screen_height; }
-uint32_t fb_get_pitch(void) { return sizeof(pixels[0]); }
-uint8_t *fb_get_base(void) { return (uint8_t *)pixels; }
+uint32_t fb_get_pitch(void) { return pitch; }
+uint8_t *fb_get_base(void) { return base; }
 
 uint32_t fb_native_color(uint32_t color) {
     color_conversions++;
@@ -296,6 +300,47 @@ static void test_large_batch_renders_only_final_screen(bool rgb) {
     check_padding();
 }
 
+static void test_panic_screen(unsigned w, unsigned h, bool rgb) {
+    char path[256];
+    memset(path, 'x', sizeof(path) - 1);
+    path[sizeof(path) - 1] = 0;
+    const struct panic_report report = {
+        .reason = "five-level firmware paging unsupported",
+        .fields = {{"Init path", path}, {"Root", "/dev/nvme0n1"},
+                   {"Errno", "2 (ENOENT)  File not found"}, {"Last", "still visible"}},
+    };
+    unsigned stride = w + 5;
+    uint32_t *frame = malloc(h * stride * sizeof(*frame));
+    assert(frame);
+    for (unsigned i = 0; i < h * stride; i++) frame[i] = SENTINEL;
+    screen_width = w;
+    screen_height = h;
+    pitch = stride * sizeof(*frame);
+    base = (uint8_t *)frame;
+    red_first = rgb;
+    fbcon_init();
+    g_fb_ready = false;
+    panic_screen(&report);
+    assert(frame[0] == SENTINEL);
+    g_fb_ready = true;
+    fbcon_set_cursor_visible(true);
+    panic_screen(&report);
+    fbcon_set_cursor_visible(false);
+    unsigned accent = 0, white = 0;
+    for (unsigned y = 0; y < h; y++) {
+        for (unsigned x = 0; x < stride; x++) {
+            uint32_t pixel = frame[y * stride + x];
+            assert((pixel == SENTINEL) == (x >= w));
+            accent += pixel == native_color(0xff926e);
+            white += pixel == native_color(0xf2f6fc);
+        }
+    }
+    assert(accent && white);
+    free(frame);
+    base = (uint8_t *)pixels;
+    pitch = sizeof(pixels[0]);
+}
+
 int main(void) {
     test_cursor_preserves_glyphs(false);
     test_cursor_preserves_glyphs(true);
@@ -311,6 +356,10 @@ int main(void) {
     test_large_batch_renders_only_final_screen(false);
     test_large_batch_renders_only_final_screen(true);
     test_small_or_absent_framebuffer();
-    puts("Framebuffer console cursor and scrolling tests passed");
+    test_panic_screen(160, 100, false);
+    test_panic_screen(320, 240, true);
+    test_panic_screen(800, 600, false);
+    test_panic_screen(1283, 801, true);
+    puts("Framebuffer console cursor, scrolling and panic screen tests passed");
     return 0;
 }

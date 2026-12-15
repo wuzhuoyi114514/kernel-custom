@@ -247,32 +247,10 @@ uint32_t generic_exception_handler(uint32_t vector, uint32_t esp) {
         return task_fault(vector == 0 ? 8 : vector == 6 ? 4 : 11);
     }
 
-    const char *names[] = {
-        [0] = "#DE Divide Error", [6] = "#UD Invalid Opcode",
-        [7] = "#NM Device Not Available", [8] = "#DF Double Fault",
-        [10] = "#TS Invalid TSS", [11] = "#NP Segment Not Present",
-        [12] = "#SS Stack-Segment Fault", [13] = "#GP General Protection Fault"
-    };
-    const char *name = vector < sizeof(names) / sizeof(names[0]) && names[vector] ?
-                       names[vector] : "Unknown Exception";
-
-    vga_set_color(COLOR_WHITE, COLOR_RED);
-    vga_puts("\n!!! KERNEL EXCEPTION !!!\n");
-    vga_puts("Exception: ");
-    vga_puts(name);
-    vga_puts("\nVector: ");
-    print_hex(vector);
-    vga_puts("\nEIP: ");
-    print_hex(eip);
-    vga_puts("\n");
-    vga_reset_color();
-
     dbg_kv("exception", "vector", vector);
     dbg_kv("exception", "eip", eip);
     dbg_kv("exception", "error", error_code);
-
-    __asm__ __volatile__("cli; hlt");
-    while(1);
+    panic_exception(vector, eip, error_code, 0);
 }
 
 static int g_shell_needs_reset = 0;

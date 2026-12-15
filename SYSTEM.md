@@ -13,11 +13,35 @@
 
 两个默认启动入口共用 `S4_ROOT`，首次运行创建持久根盘，后续启动保留账号和用户文件。`RAM64`、`SMP64` 控制 `make run` 的内存和核数，`REAL_MEM`、`SMP64` 控制 `make runreal`。无图形环境可用 `make run S4_GRAPHICS='-vga std -display none'` 或 `make runreal REAL_DISPLAY='-display none'`。第四阶段首次启动要求设置 root 和 user 的密码，之后登录进入 Shell，可运行 `desktop` 打开桌面。
 
+## 内核启动参数
+
+第四阶段的 `make run`、`make runreal`、`make runusb` 和镜像构建目标都接受 `CMDLINE`。参数改变后，下一次构建会更新对应的启动镜像，无需 `make clean`。
+
+```sh
+make run CMDLINE='quiet'
+make runreal CMDLINE='init=/bin/sh quiet'
+make stage4-usb-image CMDLINE='init=/sbin/init root=/dev/usb0 quiet'
+```
+
+优先使用 `CMDLINE`，其次是命令行简写 `init=/bin/sh`，再读取仓库根目录的 `cmdline.txt`。可用 `CMDLINE_FILE=路径` 改选配置文件。文件只写一行参数，例如 `init=/sbin/init quiet`。不提供配置时默认启动 `/sbin/init`。**`init=/bin/sh` 会跳过登录，直接进入 root 维护 Shell**，请避免将此配置留在日常使用的启动盘上。
+
+未指定 `root=` 时，`make run` 补上 `root=/dev/nvme0n1`，`make runreal` 和单 U 盘镜像补上 `root=/dev/usb0`。显式的 `root=` 会保留。`S4_ROOT` 选择宿主机上的磁盘文件，`root=` 选择内核要挂载的设备。启动后用 `cat /proc/cmdline` 查看内核收到的参数，用 `cat /proc/mounts` 查看实际挂载的根盘。
+
+`quiet` 和 `boot_silent` 隐藏屏幕上的内核启动日志，串口、panic 画面和用户程序输出仍然可见。其他未识别的参数会出现在 `/proc/cmdline`，不会改变内核行为。完整参数含自动补上的根盘参数最多为 2047 个 ASCII 字节。所有用户都能读取该文件，请勿在启动参数中填写密码。
+
 ## 第四阶段的验证范围
 
 `make test-stage4` 在临时磁盘上检查单 U 盘启动、独立 NVMe 与 USB 根盘、旧盘升级、PID 1、登录、权限和重启持久化。还会测试 RTL8139 与 E1000 的 DHCP 和 ping、AC’97 播放波形、本地软件包安装与升级，以及桌面客户端的键鼠输入和文件保存。Wi-Fi 测试使用模拟的 ESP-AT 串口对端，未连接无线网络。
 
+`make test-stage4-cmdline` 直接检查三个临时镜像中 EFI 分区的启动参数，覆盖参数优先级、显式根盘、配置文件变化和增量构建。系统和 panic 回归固定使用默认启动参数，避免本地维护配置影响测试。
+
 `make test-stage4-usb` 只运行单 U 盘回归。`make test-stage4-gl` 另用宿主机的 DRM 渲染节点验证 VirGL 图像缩放、读回和桌面交互，默认节点为 `/dev/dri/renderD128`，可用 `S4_RENDER` 改选。普通图形回归使用 GOP。串口日志和截图分别保存在 `build/stage4/test/` 和 `build/stage4/test-gl/`。
+
+## 内核崩溃画面
+
+出现 `Kernel panic` 时，请在重启前拍下画面。第四阶段加载 init 失败时会显示启动路径、实际挂载的根盘和错误码。内核异常会显示异常向量、指令地址和错误码，缺页异常还会显示 `CR2` 中的故障地址。屏幕空间不足时，长字段以 `...` 结尾，可从 COM1 串口（115200，8N1）查看完整内容。x86-64 在图形初始化前仅输出串口日志，i386 还可使用 VGA 文本模式。
+
+`make test-panic` 从第四阶段种子创建临时 NVMe 根盘，在副本中移除 `/sbin/init`，然后通过 QEMU 检查报错和画面。截图保存在 `build/panic-test/panic.ppm`，串口记录保存在 `build/panic-test/panic.log`。测试不会修改持久根盘。
 
 ## PID 1 与服务管理
 

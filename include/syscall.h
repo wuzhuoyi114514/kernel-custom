@@ -1,6 +1,7 @@
 #ifndef SYSCALL_H
 #define SYSCALL_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -621,7 +622,7 @@ static inline void *sys_mmap(void *addr, uint32_t length, int prot, int flags, i
     return (void *)ret;
 }
 
-static inline int sys_munmap(void *addr, uint32_t length) {
+static inline int sys_munmap(void *addr, size_t length) {
     int ret;
     __asm__ __volatile__(
         "int $0x80"

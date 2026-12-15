@@ -1,10 +1,12 @@
 # UEFI 实机启动
 
-当前默认开发路径为第四阶段原生 x86-64 系统。`make run` 从 USB 启动并挂载 NVMe 持久根盘，`make runreal` 在关闭 PS/2 的 q35 模拟中使用 USB 启动盘、USB 持久根盘和 USB 键鼠。两者均使用真正的 `/sbin/init` 和多用户登录，共用 `S4_ROOT`。构建与开发入口见 [系统说明](SYSTEM.md)。
+当前默认开发路径为第四阶段原生 x86-64 系统。`make run` 从 USB 启动并挂载 NVMe 持久根盘，`make runreal` 在关闭 PS/2 的 q35 模拟中使用 USB 启动盘、USB 持久根盘和 USB 键鼠。两者默认使用 `/sbin/init` 和多用户登录，共用 `S4_ROOT`。可用 `CMDLINE` 或项目根目录的 `cmdline.txt` 设置[内核启动参数](SYSTEM.md#内核启动参数)。
 
 ## 第四阶段单 U 盘启动
 
 `make stage4-usb-image` 生成 `build/stage4/akaos-stage4-usb.img`。这个 258 MiB 的 GPT 镜像包含 64 MiB FAT32 EFI 系统分区和 192 MiB 可写 ext2 根分区。根分区来自干净的 `seed.img`，不会复制 QEMU 持久盘 `S4_ROOT` 上的账号设置、密码和个人文件。
+
+写盘时请在 `make runusb` 中传入所需参数，例如 `CMDLINE='quiet'`。每次调用都会重新检查当前参数。要修改已写入的启动盘，可以直接编辑 EFI 分区根目录的 `cmdline.txt`，保留 `root=/dev/usb0`，无需重写整盘。固件提供的非空 UEFI 启动选项优先于盘上的文件。
 
 1. 用 `lsblk -o NAME,TRAN,SIZE,MODEL,LOG-SEC,MOUNTPOINTS` 找到目标 USB 整盘，备份数据并卸载所有分区。当前内核要求 xHCI、USB 大容量存储 BOT 协议、LUN 0 和 512 字节逻辑扇区。
 2. 将下面的 `/dev/sdX` 换成目标整盘设备。**写入会覆盖整盘分区表和原数据，重新写入也会清除旧的 AkaOS 账号及文件。**

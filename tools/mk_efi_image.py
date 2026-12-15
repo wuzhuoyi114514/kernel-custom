@@ -307,6 +307,8 @@ def efi(args):
         shutil.copyfile(source, args.esp_dir / target)
     # Always rewrite the command line; a previous build must not leak options.
     cmdline = os.environ.get("EFI_CMDLINE", "init=/sbin/init").strip()
+    if len(cmdline) > 2047:
+        raise ValueError("kernel command line exceeds the EFI loader limit of 2047 ASCII bytes")
     (args.esp_dir / "cmdline.txt").write_text(cmdline + "\n", encoding="ascii")
 
     with tempfile.TemporaryDirectory(prefix="efi-", dir=args.output.parent) as tmp:

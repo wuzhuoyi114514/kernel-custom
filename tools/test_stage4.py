@@ -202,6 +202,7 @@ def boot(build, output, root, device, restart, gpu, upgrade_only=False, single_u
             if single_usb:
                 check('AkaOS native x86_64' in info and 'init /sbin/init pid=1' in info, info)
                 login('user')
+                expect('cat /proc/cmdline', 'init=/sbin/init root=/dev/usb0\n')
                 expect('cat /proc/mounts', '/dev/usb0 / ext2 rw')
                 expect('initctl status', '/usr/bin/login')
                 expect('input', 'PS2Initialized: 0')
@@ -236,6 +237,7 @@ def boot(build, output, root, device, restart, gpu, upgrade_only=False, single_u
             expect('initctl status', 'AkaOS init PID 1')
             expect('initctl reload', 'request failed')
             expect('poweroff', 'root privileges required')
+            expect('cat /proc/cmdline', f'init=/sbin/init root=/dev/{device}\n')
             expect('cat /proc/mounts', '/dev/' + device + ' / ext2 rw')
             expect('input', 'USBKeyboards: 1')
             expect('cat /etc/shadow', 'cannot open')
@@ -259,6 +261,8 @@ def boot(build, output, root, device, restart, gpu, upgrade_only=False, single_u
             expect('net ping 10.0.2.2', 'Reply from 10.0.2.2')
             print(f'PASS {device} + USB HID, {nic} DHCP/ICMP and file permissions', flush=True)
             if not usb:
+                expect('stage2 munmap', '64-bit munmap lengths and bounds OK')
+                print('PASS native 64-bit munmap lengths and bounds', flush=True)
                 prompt('tone 440')
                 expect('echo $?', '0\n')
                 desktop(prompt, qmp, output, gpu)

@@ -306,8 +306,11 @@ long vm_call(struct task *t) {
         return m->brk = arg;
     }
     if (t->regs.rax == SYS_MUNMAP) {
-        size_t n = UP((uint64_t)(uint32_t)t->regs.rcx);
-        if (!n || arg % PAGE || arg < MAP_BASE || arg > MAP_END - n) return -EINVAL;
+        uint64_t len = t->regs.rcx;
+        if (!len || len > UINT64_MAX - (PAGE - 1)) return -EINVAL;
+        size_t n = UP(len);
+        if (arg % PAGE || arg < MAP_BASE || arg >= MAP_END || n > MAP_END - arg)
+            return -EINVAL;
         return remove_area(m, arg, arg + n);
     }
     struct mmap_args a;

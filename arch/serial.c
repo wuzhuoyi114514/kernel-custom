@@ -91,6 +91,12 @@ void serial_poll(void) {
     irq_restore(flags);
 }
 
+void serial_panic_flush(void) {
+    uint32_t flags = irq_save();
+    for (unsigned i = 0; i < 100000 && tx_tail != tx_head; i++) drain_tx();
+    irq_restore(flags);
+}
+
 void serial_putc(char c) {
     uint32_t flags = irq_save();
     if (serial_available) {

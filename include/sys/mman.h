@@ -20,7 +20,7 @@ static inline void *mmap(void *addr, uint32_t length, int prot, int flags, int f
     return sys_mmap(addr, length, prot, flags, fd, offset);
 }
 
-static inline int munmap(void *addr, uint32_t length) {
+static inline int munmap(void *addr, size_t length) {
     return sys_munmap(addr, length);
 }
 #endif

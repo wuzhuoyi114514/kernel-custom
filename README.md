@@ -23,6 +23,8 @@ make run
 
 `make run` 和 `make runreal` 默认共用一个本地持久盘，可用 `S4_ROOT` 指定其他路径。磁盘镜像、备份、日志和构建产物均留在本地。从早期版本升级时，请先备份旧仓库中受 Git 跟踪的 `a.img`、`b.img` 等磁盘。
 
+用 `make run CMDLINE='quiet'` 隐藏屏幕上的内核启动日志，或用 `make runreal CMDLINE='init=/bin/sh'` 直接进入维护 Shell。进入系统后可用 `cat /proc/cmdline` 查看[内核启动参数](SYSTEM.md#内核启动参数)。
+
 ## 项目文档
 
 [开发进度](goal.md) · [系统与兼容性](SYSTEM.md) · [USB](USB.md) · [网络](NETWORK.md) · [Wayland 桌面](WAYLAND.md)

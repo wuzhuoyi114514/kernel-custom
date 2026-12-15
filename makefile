@@ -15,6 +15,7 @@ DEBUG_CFLAGS = -m32 -ffreestanding -Og -Wall -Wextra -Werror=implicit-function-d
 LDFLAGS = -m elf_i386 -nostdlib
 
 BUILD_DIR = build
+S4 = $(BUILD_DIR)/stage4
 
 # 目标文件
 OBJ = $(BUILD_DIR)/boot.o $(BUILD_DIR)/kernel.o $(BUILD_DIR)/kernel/task.o $(BUILD_DIR)/kernel/fd.o $(BUILD_DIR)/kernel/pipe.o $(BUILD_DIR)/kernel/dmesg.o $(BUILD_DIR)/kernel/console.o $(BUILD_DIR)/arch/cpuid.o $(BUILD_DIR)/arch/apic.o $(BUILD_DIR)/arch/acpi.o $(BUILD_DIR)/arch/pci.o $(BUILD_DIR)/arch/ahci.o $(BUILD_DIR)/arch/rtc.o $(BUILD_DIR)/arch/hpet.o $(BUILD_DIR)/arch/usb.o $(BUILD_DIR)/arch/uhci.o $(BUILD_DIR)/arch/xhci.o $(BUILD_DIR)/arch/usb_hid.o $(BUILD_DIR)/arch/ata.o $(BUILD_DIR)/arch/debug_printf.o $(BUILD_DIR)/arch/disk.o $(BUILD_DIR)/arch/elf.o $(BUILD_DIR)/arch/fb.o $(BUILD_DIR)/arch/ext2_cat.o $(BUILD_DIR)/arch/ext2_cd.o $(BUILD_DIR)/arch/ext2_lookup.o $(BUILD_DIR)/arch/ext2_ls.o $(BUILD_DIR)/arch/gdt_flush.o $(BUILD_DIR)/arch/idt.o $(BUILD_DIR)/arch/io.o $(BUILD_DIR)/arch/keyboard.o $(BUILD_DIR)/arch/load.o $(BUILD_DIR)/arch/memory.o $(BUILD_DIR)/arch/panic.o $(BUILD_DIR)/arch/path.o $(BUILD_DIR)/arch/serial.o $(BUILD_DIR)/arch/string.o $(BUILD_DIR)/arch/vga.o $(BUILD_DIR)/fs/disk_io.o $(BUILD_DIR)/fs/inode.o $(BUILD_DIR)/fs/vfs.o $(BUILD_DIR)/fs/mount.o $(BUILD_DIR)/fs/ramfs.o $(BUILD_DIR)/fs/exec_elf.o $(BUILD_DIR)/fs/devfs.o $(BUILD_DIR)/fs/vdir.o $(BUILD_DIR)/fs/ext2_write.o $(BUILD_DIR)/fs/buffer.o $(BUILD_DIR)/arch/fbcon.o $(BUILD_DIR)/arch/tty.o $(BUILD_DIR)/arch/window.o $(BUILD_DIR)/arch/mouse.o $(BUILD_DIR)/kernel/auto_user.o
@@ -23,6 +24,7 @@ OBJ += $(BUILD_DIR)/fs/ext2_read.o $(BUILD_DIR)/fs/procfs.o $(BUILD_DIR)/arch/ac
 OBJ += $(BUILD_DIR)/src/kernel/local_socket.o $(BUILD_DIR)/src/kernel/shared_file.o
 OBJ += $(BUILD_DIR)/src/kernel/linux32.o
 OBJ += $(BUILD_DIR)/arch/ohci.o $(BUILD_DIR)/arch/ehci.o
+OBJ += $(BUILD_DIR)/arch/panic_screen.o
 $(addprefix $(BUILD_DIR)/arch/,usb.o uhci.o ohci.o ehci.o): CFLAGS += -Werror=frame-larger-than=512
 NET_OBJ = $(addprefix $(BUILD_DIR)/,arch/e1000.o net/ipv4.o net/dhcp.o net/socket.o net/tcp.o src/kernel/inet.o)
 OBJ += $(NET_OBJ)
@@ -86,8 +88,12 @@ EFI_APP=$(EFI_BUILD_DIR)/BOOTX64.EFI
 
 EFI_CFLAGS = -target x86_64-w64-windows-gnu -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra
 
-# cmdline.txt remains an optional project-local default; an explicit CMDLINE wins.
-CMDLINE ?= $(if $(wildcard cmdline.txt),$(file <cmdline.txt),init=/sbin/init)
+# Priority: CMDLINE, explicit init= shorthand, local file, normal PID 1.
+CMDLINE_FILE ?= cmdline.txt
+ifeq ($(origin init),command line)
+CMDLINE ?= init=$(init)
+endif
+CMDLINE ?= $(if $(wildcard $(CMDLINE_FILE)),$(file <$(CMDLINE_FILE)),init=/sbin/init)
 export EFI_CMDLINE = $(CMDLINE)
 
 $(EFI_BUILD_DIR)/shim.obj: efi/shim.c | $(EFI_BUILD_DIR)
@@ -223,6 +229,7 @@ K64_SRC = $(wildcard kernel64/*.c) arch/string.c arch/rtc.c arch/keyboard.c arch
 K64_SRC += arch/pci.c arch/usb.c arch/uhci.c arch/ohci.c arch/ehci.c arch/xhci.c arch/usb_hid.c arch/mouse.c
 K64_SRC += arch/e1000.c net/ipv4.c net/socket.c net/tcp.c net/dhcp.c
 K64_SRC += arch/disk.c arch/ahci.c fs/disk_io.c fs/buffer.c
+K64_SRC += arch/panic.c arch/panic_screen.c
 K64_OBJ = $(K64)/entry.o $(K64_SRC:%.c=$(K64)/%.o)
 $(K64)/%.o: %.c makefile
 	@mkdir -p $(dir $@)
@@ -389,7 +396,7 @@ run-persistent: $(BUILD_DIR)/OVMF_VARS.4m.fd
 # Stage-four real-hardware simulation. The boot ESP and persistent root both
 # travel over xHCI, matching a machine with USB-only storage and HID input.
 .PHONY: run-stage4-real
-run-stage4-real: stage4-image $(BUILD_DIR)/OVMF_VARS.4m.fd
+run-stage4-real: $(S4)/usb0.img $(S4)/seed.img $(BUILD_DIR)/OVMF_VARS.4m.fd
 	python3 tools/mk_efi_image.py persistent --upgrade-init --rootfs $(S4)/seed.img --output "$(S4_ROOT)"
 	qemu-system-x86_64 -machine q35,i8042=off -cpu max -smp $(SMP64) \
 		-accel tcg -global q35-pcihost.pci-hole64-size=0 \
@@ -641,7 +648,6 @@ clean:
 -include $(DEPS)
 
 # Fourth-stage native x86-64 system. Only the run target creates a persistent copy.
-S4 = $(BUILD_DIR)/stage4
 S4_USB_IMAGE = $(S4)/akaos-stage4-usb.img
 S4_ROOT ?= $(if $(wildcard akaos-stage4-root.img),akaos-stage4-root.img,$(if $(wildcard antigravity-stage4-root.img),antigravity-stage4-root.img,akaos-stage4-root.img))
 S4_PROGRAMS = $(S4)/login $(S4)/pkg $(S4)/tone $(S4)/wifi
@@ -653,14 +659,20 @@ $(S4)/%: stage4/%.c makefile
 $(S4)/seed.img: $(S4_PROGRAMS) stage4/pkg.py $(K64)/stage3 $(U64_ELFS) tools/mk_linux64.py tools/mk_efi_image.py $(wildcard rootfs/etc/*) makefile
 	fakeroot -- python3 -B tools/mk_linux64.py --stage4 $(S4) $@ $(K64)/stage3 $(U64_ELFS)
 
-$(S4)/nvme0n1.img $(S4)/usb0.img: $(S4)/%.img: $(BUILD_DIR)/kernel64.bin $(EFI_APP) $(K64)/rootfs.img makefile
+# Track the effective command line even when only a make variable changed.
+# Both USB layouts use the same options. Keep user input out of shell syntax.
+$(S4)/nvme0n1.cmdline $(S4)/usb0.cmdline: $(S4)/%.cmdline: FORCE
 	@mkdir -p $(S4)
-	EFI_CMDLINE='init=/sbin/init root=/dev/$*' python3 tools/mk_efi_image.py efi --output $@ \
+	@printf '%s%s\n' "$$EFI_CMDLINE" '$(if $(filter root=%,$(EFI_CMDLINE)),, root=/dev/$*)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+$(S4)/nvme0n1.img $(S4)/usb0.img: $(S4)/%.img: $(S4)/%.cmdline $(BUILD_DIR)/kernel64.bin $(EFI_APP) $(K64)/rootfs.img makefile
+	EFI_CMDLINE="$$(cat $<)" python3 tools/mk_efi_image.py efi --output $@ \
 		--esp-dir $(S4)/esp-$* --app $(EFI_APP) --kernel $(BUILD_DIR)/kernel64.bin --rootfs $(K64)/rootfs.img
 
 # A single removable disk has its own stage4 root alongside the EFI partition.
-$(S4_USB_IMAGE): $(BUILD_DIR)/kernel64.bin $(EFI_APP) $(K64)/rootfs.img $(S4)/seed.img tools/mk_efi_image.py makefile
-	EFI_CMDLINE='init=/sbin/init root=/dev/usb0' python3 tools/mk_efi_image.py efi --output $@ \
+$(S4_USB_IMAGE): $(S4)/usb0.cmdline $(BUILD_DIR)/kernel64.bin $(EFI_APP) $(K64)/rootfs.img $(S4)/seed.img tools/mk_efi_image.py makefile
+	EFI_CMDLINE="$$(cat $<)" python3 tools/mk_efi_image.py efi --output $@ \
 		--esp-dir $(S4)/esp-usb --app $(EFI_APP) --kernel $(BUILD_DIR)/kernel64.bin \
 		--rootfs $(K64)/rootfs.img --root-partition $(S4)/seed.img
 
@@ -668,15 +680,25 @@ $(S4_USB_IMAGE): $(BUILD_DIR)/kernel64.bin $(EFI_APP) $(K64)/rootfs.img $(S4)/se
 stage4-usb-image: $(S4_USB_IMAGE)
 stage4-image: $(S4)/nvme0n1.img $(S4)/usb0.img $(S4)/seed.img stage4-usb-image
 S4_GRAPHICS ?= -vga std
-run-stage4: stage4-image
+run-stage4: $(S4)/nvme0n1.img $(S4)/seed.img
 	python3 tools/mk_efi_image.py persistent --upgrade-init --rootfs $(S4)/seed.img --output "$(S4_ROOT)"
 	qemu-system-x86_64 $(subst -vga std,$(S4_GRAPHICS),$(QEMU64)) -cpu max -nic user,model=rtl8139 -device AC97 -drive if=none,id=root,format=raw,file="$(S4_ROOT)" \
 		-device nvme,drive=root,serial=akaos -drive if=none,id=esp,format=raw,snapshot=on,file=$(S4)/nvme0n1.img \
 		-device qemu-xhci,id=xhci -device usb-storage,bus=xhci.0,drive=esp,bootindex=1 \
 		-device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
 
+# These regressions require the normal PID 1 and the root for each device.
+test-stage4 test-stage4-usb test-stage4-gl test-panic: override CMDLINE = init=/sbin/init
 test-stage4: stage4-image
 	python3 -B tools/test_stage4.py $(S4)
+
+.PHONY: test-stage4-cmdline
+test-stage4-cmdline: $(BUILD_DIR)/kernel64.bin $(EFI_APP) $(K64)/rootfs.img $(S4)/seed.img
+	python3 -B tools/test_stage4_cmdline.py $(S4)
+
+.PHONY: test-panic
+test-panic: $(S4)/nvme0n1.img $(S4)/seed.img
+	python3 -B tools/test_panic.py
 
 test-stage4-usb: stage4-usb-image
 	python3 -B tools/test_stage4.py $(S4) --usb-image-only

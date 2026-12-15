@@ -136,6 +136,19 @@ static void test_full_wrap_and_recovery(void) {
     assert(save_calls == restore_calls && interrupts_enabled);
 }
 
+static void test_panic_flush(void) {
+    reset(false, 0xC0);
+    interrupts_enabled = ready = false;
+    const char *msg = "PANIC PID 1 exited\r\nSystem halted\r\n";
+    serial_puts(msg);
+    unsigned before = status_reads;
+    serial_panic_flush();
+    assert(!transmitted && !interrupts_enabled && status_reads - before <= 100000);
+    ready = true;
+    serial_panic_flush();
+    assert(!interrupts_enabled && transmitted == strlen(msg) && !memcmp(output, msg, transmitted));
+}
+
 int main(void) {
     test_absent();
     test_ready(0xC0);
@@ -144,6 +157,7 @@ int main(void) {
     test_busy_and_fifo(0xC0);
     test_busy_and_fifo(0);
     test_full_wrap_and_recovery();
+    test_panic_flush();
     puts("Serial nonblocking TX, FIFO, order, full-ring and IRQ tests passed");
     return 0;
 }

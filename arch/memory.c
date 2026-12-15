@@ -1,6 +1,6 @@
 #include "../include/memory.h"
 #include "../include/debug.h"
-#include "../include/vga.h"
+#include "../include/panic.h"
 #include "errno.h"
 
 #define PAGE_SIZE              4096u
@@ -17,7 +17,6 @@
 #define BLOCK_MAGIC            0xC0FFEE42u
 
 extern char kernel_end;
-extern void panic(const char *msg);
 
 typedef struct heap_block {
     uint32_t magic;
@@ -209,7 +208,6 @@ struct page_fault_frame {
 };
 
 extern uint32_t task_fault(uint32_t signal);
-extern void print_hex(uint32_t val);
 
 static uint32_t read_cr2(void) {
     uint32_t value;
@@ -227,16 +225,8 @@ uint32_t page_fault_handler(struct page_fault_frame *frame) {
 
     if ((frame->cs & 3) == 3) return task_fault(11); /* SIGSEGV */
 
-    vga_set_color(COLOR_WHITE, COLOR_RED);
-    vga_puts("\nKernel page fault at 0x");
-    print_hex(cr2);
-    vga_puts(", eip=0x");
-    print_hex(frame->eip);
-    vga_puts("\n");
-    vga_reset_color();
     dbg_msg("mm", "kernel page fault, halting");
-    __asm__ __volatile__("cli; hlt");
-    while (1);
+    panic_exception(14, frame->eip, err, cr2);
 }
 
 void heap_init(void) {

@@ -20,13 +20,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="akaos-fbcon-") as directory:
         temporary = Path(directory)
         # Avoid shadowing host libc with the kernel's freestanding headers.
-        for header in ("fbcon.h", "fb.h", "vga.h"):
+        for header in ("fbcon.h", "fb.h", "vga.h", "panic.h"):
             shutil.copyfile(REPO / "include" / header, temporary / header)
         executable = temporary / "test-fbcon"
         command = [args.cc, "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
                    "-fno-omit-frame-pointer", "-I", str(temporary),
                    str(REPO / "tools/test_fbcon.c"),
-                   str(REPO / "arch/fbcon.c"), "-o", str(executable)]
+                   str(REPO / "arch/fbcon.c"), str(REPO / "arch/panic_screen.c"),
+                   "-o", str(executable)]
         if not args.no_sanitize:
             command += ["-fsanitize=address,undefined"]
         subprocess.run(command, check=True)

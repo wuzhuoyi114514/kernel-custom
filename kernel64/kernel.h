@@ -9,7 +9,7 @@
 
 #define PAGE 4096UL
 #define DOWN(x) ((x) & -PAGE)
-#define UP(x) DOWN((x) + PAGE - 1)
+#define UP(x) DOWN((x) + (PAGE - 1))
 #define LOW_BASE (4UL << 20)
 #define LOW_END (64UL << 20)
 #define USER_MIN (1UL << 39)
@@ -98,6 +98,7 @@ extern unsigned ncpu;
 extern uint64_t ticks, total_pages, free_pages, heap_pages, max_phys, demand_faults, cow_faults,
     cow_copies;
 extern uint64_t kernel_root[512];
+extern char boot_cmdline[];
 static inline void activate(uint64_t *root) {
     __asm__ volatile("mov %0,%%cr3" ::"r"(root) : "memory");
 }

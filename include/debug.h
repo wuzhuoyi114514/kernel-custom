@@ -11,6 +11,8 @@ void print_hex(uint32_t v);
 void serial_putc(char c);
 /* Bounded, nonblocking TX service, called periodically by the PIT. */
 void serial_poll(void);
+/* Final bounded drain after the i386 panic handler disables timer IRQs. */
+void serial_panic_flush(void);
 void dbg_printf(const char *fmt, ...);
 
 /* dmesg ring buffer — defined in kernel/dmesg.c */

@@ -122,7 +122,7 @@ static const char *parent(struct process *p, char *path, vfs_node_t *dir) {
     return result || dir->type != VFS_TYPE_DIR ? NULL : path + n;
 }
 
-static const char *const reports[] = {"version", "meminfo", "uptime", "tasks",
+static const char *const reports[] = {"version", "meminfo", "uptime", "tasks", "cmdline",
                                       "mounts",  "cpuinfo", "vmstat", "input", "net"};
 int special(const char *path) {
     if (!strcmp(path, "/dev/tty") || !strcmp(path, "/dev/console")) return TTY;

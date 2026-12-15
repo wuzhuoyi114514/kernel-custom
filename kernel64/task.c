@@ -11,6 +11,7 @@
 #include <net.h>
 #include <e1000.h>
 #include <fs_runtime.h>
+#include <panic.h>
 
 #define QUANTUM 3
 struct task *tasks[MAX_TASKS];
@@ -76,6 +77,15 @@ static struct task *create(struct process *p) {
         }
     return NULL;
 }
+static const char *root_device(void) {
+    switch (g_root_drive) {
+    case DISK_BOOT_DRIVE: return "module";
+    case DISK_USB: return "/dev/usb0";
+    case DISK_NVME: return "/dev/nvme0n1";
+    default: return g_root_drive ? "/dev/sdb" : "/dev/sda";
+    }
+}
+
 void start_init(const char *path) {
     struct process *p = kcalloc(1, sizeof(*p));
     if (!p) panic64("init allocation");
@@ -88,7 +98,19 @@ void start_init(const char *path) {
     if (error) {
         print("init %s failed errno=%u\n", path, (uint64_t)-error);
         if (error == -ENOENT) print("init executable or ELF interpreter is missing from root disk\n");
-        panic64("cannot load init");
+        const char *why = "";
+        switch (-error) {
+        case ENOENT: why = " (ENOENT)  File not found"; break;
+        case EACCES: why = " (EACCES)  Permission denied"; break;
+        case ENOEXEC: why = " (ENOEXEC)  Cannot load ELF image"; break;
+        case ENOMEM: why = " (ENOMEM)  Out of memory"; break;
+        }
+        char code[48];
+        format(code, sizeof(code), "%u%s", (uint64_t)-error, why);
+        panic_halt(&(struct panic_report){
+            .reason = "cannot load init",
+            .fields = {{"Init path", path}, {"Root", root_device()}, {"Errno", code}},
+        });
     }
     print("init %s pid=1 rip=%x\n", path, t->regs.rip);
     enqueue(t);
@@ -483,7 +505,7 @@ static void timer_tick(void) {
 int dispatch(struct frame *f, uintptr_t cr2) {
     if (!(f->cs & 3) && f->vector < 32) {
         print("kernel exception %u rip=%x err=%x cr2=%x\n", f->vector, f->rip, f->error, cr2);
-        panic64("kernel exception");
+        panic_exception(f->vector, f->rip, f->error, cr2);
     }
     struct cpu *c = this_cpu();
     kernel_lock(c);
@@ -583,13 +605,10 @@ unsigned proc_report(char *buf, size_t cap, const char *name) {
 #define APPEND(...) (n += format(buf + n, cap - n, __VA_ARGS__))
     if (!strcmp(name, "version"))
         APPEND("AkaOS 0.1 x86_64\n");
+    else if (!strcmp(name, "cmdline"))
+        APPEND("%s\n", boot_cmdline);
     else if (!strcmp(name, "mounts"))
-        APPEND("%s / ext2 rw 0 0\nproc /proc proc ro 0 0\n", g_root_drive == DISK_BOOT_DRIVE
-                                                                 ? "module"
-                                                             : g_root_drive == DISK_USB ? "/dev/usb0"
-                                                             : g_root_drive == DISK_NVME ? "/dev/nvme0n1"
-                                                             : g_root_drive ? "/dev/sdb"
-                                                                            : "/dev/sda");
+        APPEND("%s / ext2 rw 0 0\nproc /proc proc ro 0 0\n", root_device());
     else if (!strcmp(name, "net")) {
         APPEND("Driver: %s\nLink: %s\n", nic_name, net.link ? "up" : "down");
         const uint32_t addresses[] = {net.ip, net.mask, net.gateway, net.dns};

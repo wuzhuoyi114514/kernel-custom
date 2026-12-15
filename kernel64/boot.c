@@ -3,6 +3,7 @@
 #include <disk.h>
 #include <net.h>
 #include <fbcon.h>
+#include <panic.h>
 #include <keyboard.h>
 #include <usb.h>
 #include <stdarg.h>
@@ -35,6 +36,9 @@ uint8_t inb(uint16_t port) {
     return v;
 }
 #define COM 0x3f8
+static bool quiet_boot;
+char boot_cmdline[2048]; /* Same capacity as the EFI handoff, including NUL. */
+
 void serial_putc(char c) {
     for (unsigned n = 0; n < 100000; n++) {
         if (inb(COM + 5) & 32) {
@@ -48,7 +52,7 @@ void serial_puts(const char *s) {
         serial_putc(*s++);
 }
 void console_bytes(const char *s, unsigned n) {
-    if (g_fb_ready) fbcon_write(s, n);
+    if (g_fb_ready && !quiet_boot) fbcon_write(s, n);
     for (unsigned i = 0; i < n; i++) {
         if (s[i] == '\n') serial_putc('\r');
         serial_putc(s[i]);
@@ -104,9 +108,7 @@ void print(const char *fmt, ...) {
     console_bytes(msg, n);
 }
 _Noreturn void panic64(const char *msg) {
-    print("PANIC %s\n", msg);
-    for (;;)
-        __asm__ volatile("cli; hlt");
+    panic(msg);
 }
 
 /* The native console polls i8042 and COM1 from the boot CPU's timer. */
@@ -132,6 +134,34 @@ void poll_input(void) {
     if (keyboard_pending() || ticks % (HZ / 10) == 0) wake(WAIT_INPUT, NULL);
 }
 
+static int parse_cmdline(const struct multiboot_info *mb, char init[PATH_LEN]) {
+    int drive = -1;
+    if (!(mb->flags & 4) || !mb->cmdline) return drive;
+    strncpy(boot_cmdline, (const char *)(uintptr_t)mb->cmdline, sizeof(boot_cmdline) - 1);
+    int len = strlen(boot_cmdline);
+    while (len && boot_cmdline[len - 1] <= ' ') boot_cmdline[--len] = 0;
+
+    /* Temporarily terminate each argument, preserving the line for /proc/cmdline. */
+    for (char *p = boot_cmdline; *p;) {
+        while (*p && *p <= ' ') p++;
+        char *arg = p;
+        while (*p > ' ') p++;
+        char sep = *p;
+        *p = 0;
+        if (!strcmp(arg, "root=/dev/sda")) drive = 0;
+        else if (!strcmp(arg, "root=/dev/sdb")) drive = 1;
+        else if (!strcmp(arg, "root=/dev/nvme0n1")) drive = DISK_NVME;
+        else if (!strcmp(arg, "root=/dev/usb0")) drive = DISK_USB;
+        else if (!strcmp(arg, "quiet") || !strcmp(arg, "boot_silent")) quiet_boot = true;
+        else if (!strncmp(arg, "init=", 5)) {
+            strncpy(init, arg + 5, PATH_LEN - 1);
+            init[PATH_LEN - 1] = 0;
+        }
+        *p = sep;
+    }
+    return drive;
+}
+
 _Noreturn void kmain64(uint64_t magic, struct multiboot_info *mb) {
     outb(COM + 1, 0);
     outb(COM + 3, 128);
@@ -142,6 +172,8 @@ _Noreturn void kmain64(uint64_t magic, struct multiboot_info *mb) {
     outb(COM + 4, 11);
     print("AkaOS native x86_64\n");
     if (magic != 0x2badb002 || !mb) panic64("bad boot information");
+    char init[PATH_LEN] = "/sbin/init";
+    int drive = parse_cmdline(mb, init);
     memory_start(mb);
     if ((mb->flags & (1 << 12)) && mb->framebuffer_bpp == 32 && mb->framebuffer_addr < max_phys &&
         (uint64_t)mb->framebuffer_height * mb->framebuffer_pitch <=
@@ -157,32 +189,11 @@ _Noreturn void kmain64(uint64_t magic, struct multiboot_info *mb) {
     net_init(true);
     audio_init();
     gpu_init();
-    int drive = -1;
-    char init[PATH_LEN] = "/sbin/init";
-    if (mb->flags & 4) {
-        const char *p = (void *)(uintptr_t)mb->cmdline;
-        while (*p) {
-            while (*p && *p <= ' ')
-                p++;
-            if (!strncmp(p, "root=/dev/sd", 12) && (p[12] == 'a' || p[12] == 'b') && p[13] <= ' ')
-                drive = p[12] - 'a';
-            if (!strncmp(p, "root=/dev/nvme0n1", 17) && p[17] <= ' ') drive = DISK_NVME;
-            if (!strncmp(p, "root=/dev/usb0", 14) && p[14] <= ' ') drive = DISK_USB;
-            if (!strncmp(p, "init=", 5)) {
-                p += 5;
-                unsigned n = 0;
-                while (*p > ' ' && n < sizeof(init) - 1)
-                    init[n++] = *p++;
-                init[n] = 0;
-            }
-            while (*p > ' ')
-                p++;
-        }
-    }
     fs_start(mb, drive);
     cpu_start(mb);
     kernel_lock(&cpus[0]);
     start_init(init);
+    quiet_boot = false;
     kernel_unlock();
     idle(cpus[0].top);
 }

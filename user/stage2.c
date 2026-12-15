@@ -110,6 +110,27 @@ static int memory(int large) {
     puts("COW copyout, parent isolation and reclaim OK");
     return 0;
 }
+static int munmap_lengths(void) {
+    /* The native mmap ABI accepts 32-bit lengths. Page rounding gives us a
+     * sparse 4 GiB area without allocating 4 GiB of physical memory. */
+    const size_t four_gib = (size_t)UINT32_MAX + 1;
+    unsigned char *p = mmap(NULL, UINT32_MAX, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    p[0] = 17;
+    p[UINT32_MAX - 1] = 29;
+    CHECK(munmap(p, four_gib + 1) == -EINVAL);
+    CHECK(munmap(p, 0) == -EINVAL);
+    CHECK(munmap(p + 1, PAGE) == -EINVAL);
+    CHECK(munmap(p, UINT64_MAX) == -EINVAL);
+    CHECK(munmap(p, UINT64_MAX - (PAGE - 1)) == -EINVAL);
+    CHECK(munmap((void *)(UINTPTR_MAX - (PAGE - 1)), PAGE) == -EINVAL);
+    CHECK(p[0] == 17 && p[UINT32_MAX - 1] == 29);
+    CHECK(!munmap(p, four_gib));
+    CHECK(write(1, p, 1) == -EFAULT && write(1, p + UINT32_MAX - 1, 1) == -EFAULT);
+    puts("64-bit munmap lengths and bounds OK");
+    return 0;
+}
 /* A second CPU may retain the translation until the unmap IPI. Touch a
  * replacement mapping at the same VA only after the owner publishes it. */
 static unsigned phase;
@@ -211,6 +232,8 @@ static int isolation(void) {
 int main(int argc, char **argv) {
     CHECK(sizeof(void *) == 8 && (uintptr_t)argv > UINT32_MAX);
     if (argc > 1 && !strcmp(argv[1], "faults")) return isolation();
+    if (argc > 1 && !strcmp(argv[1], "munmap")) return munmap_lengths();
+    CHECK(!munmap_lengths());
     CHECK(!memory(argc > 1 && !strcmp(argv[1], "large")));
     CHECK(!threading());
     CHECK(!mapping_changes());
