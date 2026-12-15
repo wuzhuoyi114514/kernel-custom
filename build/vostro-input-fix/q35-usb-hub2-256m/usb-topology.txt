@@ -1,5 +1,0 @@
-  Device 0.1, Port 1, Speed 5000 Mb/s, Product QEMU USB MSD
-  Device 0.1, Port 2, Speed 12 Mb/s, Product QEMU USB Hub, ID: hub0
-  Device 0.2, Port 2.1, Speed 12 Mb/s, Product QEMU USB Hub, ID: hub1
-  Device 0.3, Port 2.1.1, Speed 12 Mb/s, Product QEMU USB Keyboard, ID: keyboard
-  Device 0.4, Port 2.1.2, Speed 12 Mb/s, Product QEMU USB Mouse, ID: mouse

@@ -1,1 +1,0 @@
--m32 -ffreestanding -O2 -Wall -Wextra -Werror=implicit-function-declaration -fno-pie -fno-stack-protector -mno-sse -mno-sse2 -Iinclude -fno-asynchronous-unwind-tables -fno-unwind-tables -D__KERNEL__ -DLOG_LEVEL=2 -MMD -MP

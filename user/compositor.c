@@ -1,4 +1,4 @@
-/* Antigravity's two-client Wayland demo, using the GOP blit backend. */
+/* AkaOS's two-client Wayland demo, using the GOP blit backend. */
 #include "wayland_server.h"
 #include "desktop_draw.h"
 #include <sys/wait.h>
@@ -48,7 +48,7 @@ static bool render(int x, int y, int w, int h) {
         bottom = clamp(top + rows, top, end);
         wallpaper();
         fill(0, 0, screen.width, 36, 0x14182d);
-        text(18, 14, "ANTIGRAVITY   /   WAYLAND", 1, 0x74eddb);
+        text(18, 14, "AKAOS   /   WAYLAND", 1, 0x74eddb);
         text(screen.width-218, 14, "wl_shm    +    xdg-shell", 1, 0xdddaf1);
         center(screen.width/2, screen.height-28, "TAB  Focus     Arrows / drag  Move     Q  Quit", 1, 0xffffff);
         draw_window(&clients[1-focus], false);
@@ -108,7 +108,7 @@ static int launch(int index) {
     int pid = sys_fork();
     if (pid) return pid;
     sys_close(listener);
-    char *args[] = {"/wayland_client.elf", index ? "horizon" : "spectrum", NULL};
+    char *args[] = {"/usr/bin/wayland_client", index ? "horizon" : "spectrum", NULL};
     sys_execve(args[0], args, NULL);
     sys_exit(1);
     return -1;

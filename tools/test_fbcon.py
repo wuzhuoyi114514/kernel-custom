@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--no-sanitize", action="store_true",
                         help="omit address/undefined sanitizers")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="antigravity-fbcon-") as directory:
+    with tempfile.TemporaryDirectory(prefix="akaos-fbcon-") as directory:
         temporary = Path(directory)
         # Avoid shadowing host libc with the kernel's freestanding headers.
         for header in ("fbcon.h", "fb.h", "vga.h"):

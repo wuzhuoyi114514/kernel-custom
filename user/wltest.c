@@ -78,6 +78,11 @@ static void exercise(void) {
 }
 
 void _start(void) {
+#ifdef __x86_64__
+    /* Fault in the static client buffers and code before taking the
+     * baseline. The x86-64 loader demand-pages this executable. */
+    exercise();
+#endif
     uint32_t before = free_kib();
     for (int i = 0; i < 3; i++) {
         exercise();

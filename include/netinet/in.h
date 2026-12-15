@@ -1,5 +1,5 @@
-#ifndef ANTIGRAVITY_NETINET_IN_H
-#define ANTIGRAVITY_NETINET_IN_H
+#ifndef AKAOS_NETINET_IN_H
+#define AKAOS_NETINET_IN_H
 #include <stdint.h>
 #include <sys/socket.h>
 

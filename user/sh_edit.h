@@ -54,8 +54,10 @@ static void match_directory(char *match, const char *dir, const char *prefix, in
         char *name = entry.d_name;
         if (programs) {
             int length = strlen(name);
-            if (length <= 4 || strcmp(name + length - 4, ".elf")) continue;
-            if (!strchr(prefix, '.')) name[length - 4] = '\0';
+            /* Native ext2 uses file type 1, other filesystems may use DT_REG. */
+            if (entry.d_type != 1 && entry.d_type != 8) continue;
+            if (length > 4 && !strcmp(name + length - 4, ".elf") && !strchr(prefix, '.'))
+                name[length - 4] = '\0';
         }
         match_name(match, prefix, name);
     }

@@ -1,0 +1,2 @@
+# Boot preparation runs once before console services.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin

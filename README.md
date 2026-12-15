@@ -1,0 +1,28 @@
+# AkaOS
+
+AkaOS 是一个实验性操作系统，当前主线是原生 x86-64 内核和第四阶段用户环境。系统从 UEFI 启动，由 `/sbin/init` 管理服务和本地登录。项目也保留了 i386 内核和回归测试。
+
+## 在 QEMU 中运行
+
+在 x86-64 Linux 上构建。需要 GNU Make、GCC、binutils、NASM、Clang、LLD、glibc 和 libcrypt 开发文件，以及系统 Python 3、fakeroot、e2fsprogs、dosfstools、mtools、sgdisk、sfdisk 和 QEMU。镜像构建器会从宿主系统复制 Bash、Coreutils、Python 和 GCC 等程序，具体路径见 [系统说明](SYSTEM.md)。仓库提供 QEMU 使用的 OVMF 固件。
+
+```sh
+make -j4
+make run
+```
+
+首次启动时分别为 `root` 和 `user` 设置密码。用 `user` 登录，输入 `desktop` 打开桌面，按 Esc 返回 Shell。用 `exit` 退出登录，切换到 `root` 后可用 `poweroff` 关机。
+
+| 命令 | 用途 |
+| --- | --- |
+| `make run` | QEMU 使用 NVMe 持久根盘 |
+| `make runreal` | QEMU 使用 USB 启动盘、USB 持久根盘和 USB 键鼠，关闭 PS/2 |
+| `make stage4-usb-image` | 生成 `build/stage4/akaos-stage4-usb.img`，写盘前请阅读 [UEFI 说明](UEFI.md) |
+| `make test-stage4` | 在临时磁盘上验证启动、持久化、权限、驱动、包管理和桌面 |
+| `make test-uefi` | 验证 i386 兼容系统的 UEFI 启动 |
+
+`make run` 和 `make runreal` 默认共用一个本地持久盘，可用 `S4_ROOT` 指定其他路径。磁盘镜像、备份、日志和构建产物均留在本地。从早期版本升级时，请先备份旧仓库中受 Git 跟踪的 `a.img`、`b.img` 等磁盘。
+
+## 项目文档
+
+[开发进度](goal.md) · [系统与兼容性](SYSTEM.md) · [USB](USB.md) · [网络](NETWORK.md) · [Wayland 桌面](WAYLAND.md)

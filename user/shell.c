@@ -1,6 +1,6 @@
 #include "syscall.h"
 
-#define NULL ((void*)0)
+#include "sh_path.h"
 
 #define LINE_MAX 256
 #define MAX_ARGS 32
@@ -18,21 +18,6 @@ static void sys_write_str(const char *s) {
     int len = 0;
     while (s[len]) len++;
     sys_write(1, s, len);
-}
-
-static int strlen(const char *s) {
-    int i = 0;
-    while (s[i]) i++;
-    return i;
-}
-
-static int strcmp(const char *a, const char *b) {
-    while (*a && *a == *b) { a++; b++; }
-    return *(unsigned char*)a - *(unsigned char*)b;
-}
-
-static void strcpy(char *dst, const char *src) {
-    while ((*dst++ = *src++));
 }
 
 static const char *env_get(const char *name) {
@@ -254,33 +239,8 @@ static void execute_command(char *cmdline) {
     if (argc == 0) return;
     int ret = execute_builtin(argc, argv);
     if (ret == -1) {
-        /* Not a builtin — try to load and run as an external ELF program. */
-        char path[LINE_MAX];
-        const char *src = argv[0];
-        /* Strip leading "./" since the kernel resolves from root. */
-        if (src[0] == '.' && src[1] == '/') src += 2;
-        strcpy(path, src);
-
-        ret = sys_exec(path);
-
-        /* If not found and the name has no extension, try appending .elf */
-        if (ret == -1) {
-            int plen = strlen(path);
-            int dot = 0;
-            for (int i = plen - 1; i > 0; i--) {
-                if (path[i] == '/') break;
-                if (path[i] == '.') { dot = 1; break; }
-            }
-            if (!dot && plen + 4 < LINE_MAX) {
-                path[plen]     = '.';
-                path[plen + 1] = 'e';
-                path[plen + 2] = 'l';
-                path[plen + 3] = 'f';
-                path[plen + 4] = '\0';
-                ret = sys_exec(path);
-            }
-        }
-
+        const char *path = search_path(argv[0], env_get("PATH"));
+        if (path) ret = sys_exec(path);
         if (ret == -1) {
             sys_write_str(argv[0]);
             sys_write_str(": command not found");
@@ -400,11 +360,12 @@ static void read_line(char *buf, int max) {
 
 void _start(void) {
     char line[LINE_MAX];
-    env_set("SHELL", "antigravity-sh");
-    env_set("USER", "user");
-    env_set("HOME", "/");
+    env_set("PATH", DEFAULT_PATH);
+    env_set("SHELL", "/bin/shell");
+    env_set("USER", "root");
+    env_set("HOME", "/root");
     env_set("PS1", "$ ");
-    sys_write_str("Antigravity OS Shell\n");
+    sys_write_str("AkaOS Shell\n");
     sys_write_str("Type 'help' for commands.\n\n");
     for (;;) {
         show_prompt();

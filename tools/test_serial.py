@@ -16,7 +16,7 @@ def main():
     parser.add_argument("--no-sanitize", action="store_true",
                         help="omit address/undefined sanitizers")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="antigravity-serial-") as directory:
+    with tempfile.TemporaryDirectory(prefix="akaos-serial-") as directory:
         executable = Path(directory) / "test-serial"
         command = [args.cc, "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
                    "-fno-omit-frame-pointer", str(REPO / "tools/test_serial.c"),

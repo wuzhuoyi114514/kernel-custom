@@ -96,12 +96,19 @@ struct ext2_group_desc; // 前置声明
 struct ext2_inode;      // 前置声明
                         
 void read_inode(uint32_t inode_num,  struct ext2_superblock *sb, struct ext2_group_desc *gdt, struct ext2_inode *out_inode);
+int ext2_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 bool ext2_vfs_readdir(vfs_node_t *node, uint32_t *cookie, struct dirent *out);
 
 /* Write support (fs/ext2_write.c) */
 uint32_t ext2_create(uint32_t parent_inode_num, const char *name);
 uint32_t ext2_mkdir(uint32_t parent_inode_num, const char *name);
-bool ext2_write_file(uint32_t inode_num, uint32_t offset, uint32_t size,
+uint32_t ext2_lookup(uint32_t dir_inode_num, const char *name);
+int ext2_write_file(uint32_t inode_num, uint32_t offset, uint32_t size,
                      const uint8_t *buffer);
+bool ext2_owner(uint32_t, uint16_t, uint16_t, unsigned);
+bool ext2_chmod(uint32_t ino, unsigned mode);
 bool ext2_truncate(uint32_t inode_num);
+bool ext2_touch(uint32_t ino);
+int ext2_remove(vfs_node_t *parent, const char *name, bool directory);
+int ext2_rename(vfs_node_t *from, const char *old, vfs_node_t *to, const char *name);
 #endif

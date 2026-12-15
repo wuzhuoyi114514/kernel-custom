@@ -3,6 +3,7 @@
 #include "../include/ext2.h"
 #include "../include/debug.h"
 #include "../include/disk.h"
+#include "string.h"
 #include "../include/fs_runtime.h"
 
 bool bc_read_block(uint32_t block_id, uint8_t *buf);
@@ -37,62 +38,53 @@ struct mbr_sector {
 
  
 
-// ==================== 【核心新增 2】: 动态探测分区函数 ====================
-/*
- * Scan the ATA drives for an ext2 filesystem and remember which one holds
- * the root. The UEFI setup attaches the FAT ESP as drive 0 and a.img as
- * drive 1, while the BIOS setup has ext2 on drive 0 — probing both keeps
- * either path working. On success g_root_drive/ext2_start_lba are set and
- * the function returns; otherwise the legacy defaults are kept.
- */
-void probe_ext2_partition(void) {
-    uint8_t mbr_buffer[512];
-    uint8_t sb_buffer[1024];
+/* The block cache holds 1 KiB lines and the primary GDT occupies one block.
+ * Reject other layouts before putting any of their metadata in the cache. */
+static bool supported_root(const struct ext2_superblock *sb) {
+    if (sb->s_magic != 0xef53 || sb->s_log_block_size || sb->s_first_data_block != 1 ||
+        (sb->s_rev_level && sb->s_inode_size != sizeof(struct ext2_inode)) ||
+        (sb->s_feature_incompat & ~2u) || (sb->s_feature_ro_compat & ~3u) ||
+        (sb->s_feature_compat & 4u) || !sb->s_blocks_per_group ||
+        sb->s_blocks_per_group > 8192 || !sb->s_inodes_per_group ||
+        sb->s_inodes_per_group > 8192 || sb->s_inodes_per_group % 8 ||
+        sb->s_blocks_count < 4 || sb->s_inodes_count < 11) return false;
+    uint32_t groups = 1 + (sb->s_blocks_count - 2) / sb->s_blocks_per_group;
+    return groups <= 1024 / sizeof(struct ext2_group_desc) &&
+           sb->s_inodes_count <= groups * sb->s_inodes_per_group;
+}
 
-    /* The firmware-loaded image makes a USB-only boot independent of a
-     * native USB storage driver and avoids touching an internal disk. */
-    const uint32_t drives[] = {DISK_BOOT_DRIVE, 0, 1};
-    for (uint32_t index = 0; index < sizeof(drives) / sizeof(drives[0]); index++) {
-        uint32_t drive = drives[index];
-        if (!disk_drive_present(drive)) {
-            dbg_kv("fs", "drive absent", drive);
-            continue;
+static bool try_root(uint32_t drive, struct ext2_superblock *sb, bool explicit_disk) {
+    struct mbr_sector mbr;
+    if (!disk_drive_present(drive) || !disk_read_ex(drive, 0, (uint8_t *)&mbr, 1)) return false;
+    uint32_t lba = 0, sectors = UINT32_MAX;
+    if (mbr.signature == 0xaa55) {
+        for (int i = 0; i < 4; i++) {
+            if (mbr.partitions[i].partition_type != 0x83) continue;
+            lba = mbr.partitions[i].start_lba;
+            sectors = mbr.partitions[i].total_sectors;
+            break;
         }
-
-        // 读取该磁盘第一个物理扇区 (LBA 0)
-        uint32_t lba = 0;
-        if (disk_read_ex(drive, 0, mbr_buffer, 1)) {
-            struct mbr_sector *mbr = (struct mbr_sector *)mbr_buffer;
-
-            // 如果 MBR 签名有效，就去遍历分区表
-            if (mbr->signature == 0xAA55) {
-                for (int i = 0; i < 4; i++) {
-                    if (mbr->partitions[i].partition_type == 0x83) {
-                        lba = mbr->partitions[i].start_lba;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 超级块位于字节偏移 1024 处 = LBA lba+2，验证 ext2 魔数
-        if (disk_read_ex(drive, lba + 2, sb_buffer, 2)) {
-            struct ext2_superblock *sb = (struct ext2_superblock *)sb_buffer;
-            if (sb->s_magic == 0xEF53) {
-                g_root_drive = drive;
-                ext2_start_lba = lba;
-                dbg_kv("fs", "ext2 found on drive", drive);
-                dbg_kv("fs", "ext2_start_lba", ext2_start_lba);
-                return;
-            }
-        }
-        dbg_kv("fs", "no ext2 on drive", drive);
     }
+    if (lba > 0x0fffffffu - 4 || !disk_read_ex(drive, lba + 2, (uint8_t *)sb, 2) ||
+        !supported_root(sb) || sb->s_blocks_count > sectors / 2 ||
+        sb->s_blocks_count > (0x10000000u - lba) / 2) return false;
+    /* Never adopt an unrelated ext2 disk just because a SATA port is present. */
+    if (explicit_disk && ((strncmp(sb->s_volume_name, "AKAOS", 6) && strncmp(sb->s_volume_name, "ANTIGRAVITY", 12)) || sb->s_state != 1))
+        return false;
+    g_root_drive = drive;
+    ext2_start_lba = lba;
+    dbg_kv("fs", "ext2 found on drive", drive);
+    dbg_kv("fs", "ext2_start_lba", lba);
+    return true;
+}
 
-    // 降级处理：没找到 ext2，保持裸镜像默认值（根将回退到 ramfs）
-    g_root_drive = 0;
-    ext2_start_lba = 0;
-    dbg_msg("fs", "no ext2 found on any drive, defaulting to raw lba 0");
+bool probe_ext2_partition(int requested_drive, struct ext2_superblock *sb) {
+    if (requested_drive >= 0) {
+        if (try_root(requested_drive, sb, true)) return true;
+        dbg_warn("fs", "requested root unavailable, only RAM fallback allowed");
+    }
+    if (disk_drive_present(DISK_BOOT_DRIVE)) return try_root(DISK_BOOT_DRIVE, sb, false);
+    return requested_drive < 0 && (try_root(0, sb, false) || try_root(1, sb, false));
 }
 
 /**
@@ -108,7 +100,7 @@ void fs_init(struct ext2_superblock *sb) {
         g_inode_size = 128;
     }
     
-    // 3. 预计算每个块能存多少个 Inode，这样读取时就不需要实时做除法了
+    g_inodes_per_group = sb->s_inodes_per_group;
     g_inodes_per_block = g_block_size / g_inode_size;
     
     dbg_kv("fs", "block_size", g_block_size);

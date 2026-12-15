@@ -1,1 +1,0 @@
-qemu-system-x86_64: -drive if=pflash,format=raw,snapshot=on,file=/home/wuzhu/os/ovmf/OVMF_VARS.4m.fd: Could not open temporary file '/var/tmp/vl.31D4Z3': Read-only file system

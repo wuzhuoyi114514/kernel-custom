@@ -19,9 +19,10 @@ void vfs_register_fs_type(vfs_fs_type_t *type) { registered = type; }
 uint32_t vfs_mount_count(void) { return 2; }
 const mount_entry_t *vfs_mount_get(uint32_t idx) { return &mounts[idx]; }
 void tty_write(const char *buf, int len) { (void)buf; (void)len; }
-void xhci_poll(void) { polls++; }
-void xhci_input_status(struct usb_input_status *s) {
+void usb_poll(void) { polls++; }
+void usb_input_status(struct usb_input_status *s) {
     memset(s, 0, sizeof(*s)); s->running = 1; s->keyboards = 2; s->mice = 1;
+    s->xhci = 1; s->uhci = 3;
     s->pci_id = 0xA2AF8086; s->mmio_low = 0xF7210000;
 }
 void keyboard_get_status(struct keyboard_status *s) {
@@ -86,6 +87,11 @@ int main(void) {
     assert(fs->ops->snapshot(&node,&overflow_data,&overflow_size)<0);
     assert(!overflow_data && !overflow_size);
     registered->name="procfs";
+    assert(fs->ops->lookup(&root,"input",&node));
+    check_snapshot(&node,"USBController: running\nUHCI: 3\nOHCI: 0\nEHCI: 0\nxHCI: 1\n"
+                         "USBKeyboards: 2\nUSBMice: 1\nPS2Initialized: 1\nPS2Scancodes: 4294967295\n"
+                         "USBScancodes: 30\nUSBPCI: 0xA2AF8086\nUSBMMIO: 0x00000000F7210000\n"
+                         "CountScope: USB HID interfaces; PS/2 readiness is separate\n");
     assert(fs->ops->lookup(&root,"meminfo",&node));
     check_snapshot(&node,"MemTotal: 64 kB\nMemFree: 32 kB\nMemUsed: 32 kB\n"
                          "HeapTotal: 512 kB\nHeapFree: 488 kB\nManagedLimit: 131072 kB\n"

@@ -74,12 +74,12 @@ static inline int accept(int sockfd, struct sockaddr *addr, uint32_t *addrlen) {
 
 static inline int sendto(int fd, const void *buf, unsigned n, int flags,
                          const struct sockaddr *addr, socklen_t len) {
-    return sys_socketcall(SC_SENDTO, (uint32_t[]){fd, (uint32_t)buf, n, flags, (uint32_t)addr, len});
+    return sys_socketcall(SC_SENDTO, (uintptr_t[]){fd, (uintptr_t)buf, n, flags, (uintptr_t)addr, len});
 }
 
 static inline int recvfrom(int fd, void *buf, unsigned n, int flags,
                            struct sockaddr *addr, socklen_t *len) {
-    return sys_socketcall(SC_RECVFROM, (uint32_t[]){fd, (uint32_t)buf, n, flags, (uint32_t)addr, (uint32_t)len});
+    return sys_socketcall(SC_RECVFROM, (uintptr_t[]){fd, (uintptr_t)buf, n, flags, (uintptr_t)addr, (uintptr_t)len});
 }
 
 static inline int send(int fd, const void *buf, unsigned n, int flags) {
@@ -91,23 +91,23 @@ static inline int recv(int fd, void *buf, unsigned n, int flags) {
 }
 
 static inline int getsockname(int fd, struct sockaddr *addr, socklen_t *len) {
-    return sys_socketcall(SC_GETSOCKNAME, (uint32_t[]){fd, (uint32_t)addr, (uint32_t)len});
+    return sys_socketcall(SC_GETSOCKNAME, (uintptr_t[]){fd, (uintptr_t)addr, (uintptr_t)len});
 }
 
 static inline int getpeername(int fd, struct sockaddr *addr, socklen_t *len) {
-    return sys_socketcall(SC_GETPEERNAME, (uint32_t[]){fd, (uint32_t)addr, (uint32_t)len});
+    return sys_socketcall(SC_GETPEERNAME, (uintptr_t[]){fd, (uintptr_t)addr, (uintptr_t)len});
 }
 
 static inline int setsockopt(int fd, int level, int name, const void *value, socklen_t len) {
-    return sys_socketcall(SC_SETSOCKOPT, (uint32_t[]){fd, level, name, (uint32_t)value, len});
+    return sys_socketcall(SC_SETSOCKOPT, (uintptr_t[]){fd, level, name, (uintptr_t)value, len});
 }
 
 static inline int getsockopt(int fd, int level, int name, void *value, socklen_t *len) {
-    return sys_socketcall(SC_GETSOCKOPT, (uint32_t[]){fd, level, name, (uint32_t)value, (uint32_t)len});
+    return sys_socketcall(SC_GETSOCKOPT, (uintptr_t[]){fd, level, name, (uintptr_t)value, (uintptr_t)len});
 }
 
 static inline int shutdown(int fd, int how) {
-    return sys_socketcall(SC_SHUTDOWN, (uint32_t[]){fd, how});
+    return sys_socketcall(SC_SHUTDOWN, (uintptr_t[]){fd, how});
 }
 #endif
 

@@ -68,7 +68,7 @@ absent:
 }
 
 int mouse_event_pop(struct mouse_event *ev) {
-    xhci_poll();
+    usb_poll();
     if (mouse.head == mouse.tail)
         return -1;
     *ev = mouse.events[mouse.tail];

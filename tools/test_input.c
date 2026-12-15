@@ -51,7 +51,7 @@ void outb(uint16_t port, uint8_t data) {
     }
 }
 
-void xhci_poll(void) {}
+void usb_poll(void) {}
 
 static void key(uint8_t code) {
     keyboard_feed_scancode(code);

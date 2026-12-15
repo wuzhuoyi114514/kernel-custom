@@ -70,11 +70,11 @@ static uint32_t pci_read_config(uint8_t bus, uint8_t dev, uint8_t func, uint8_t 
 void fb_init(uint64_t addr, uint32_t width, uint32_t height,
     uint32_t pitch, uint8_t bpp)
 {
-    if (addr >> 32) {
+    if (sizeof(uintptr_t) == 4 && addr >> 32) {
         serial_puts("[fb] WARNING: framebuffer addr > 4GB, truncating to 32-bit\n");
     }
 
-    g_fb = (uint8_t *)(uint32_t)addr;
+    g_fb = (uint8_t *)(uintptr_t)addr;
     g_width = width;
     g_height = height;
     g_pitch = pitch;

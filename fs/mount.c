@@ -96,6 +96,7 @@ int vfs_mount(const char *mountpoint, const char *fstype,
     }
 
     memset(m, 0, sizeof(*m));
+    if (source) strncpy(m->source, source, sizeof(m->source) - 1);
     strncpy(m->mountpoint, mountpoint, sizeof(m->mountpoint) - 1);
     m->type = type;
     m->fs   = fs;

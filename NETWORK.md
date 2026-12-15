@@ -1,10 +1,12 @@
-# Antigravity OS 的 IPv4 网络
+# AkaOS 的 IPv4 网络
 
 ## 启动和使用
 
-普通启动只提供本机回环。运行 `make run-net` 可启用 QEMU E1000 和 DHCP。
-如需指定其他初始程序，使用 `make run CMDLINE='init=/sh.elf net=dhcp'`，
-将其中的 `/sh.elf` 换成目标路径。相同的启动参数也适用于 `make runreal`。
+默认的第四阶段入口 `make run` 和 `make runreal` 使用 RTL8139 网卡与 DHCP，登录后可用 `net` 查看网络状态，用 `net ping 10.0.2.2` 检查虚拟网关。
+
+`make test-stage4` 分别用 RTL8139 和 E1000 检查地址分配与网关连通性。`wifi` 通过 COM2 控制外接 ESP-AT 模块，由模块完成无线连接、DHCP 和 TCP。回归使用模拟的串口对端检查加入网络、查询、HTTP 请求和断开流程，尚未验证实体无线模块或支持常见 PCIe、USB 无线网卡。
+
+本章后续描述 i386 网络实现。`make runuefi` 默认提供本机回环，`make run-net` 启用 QEMU E1000 和 DHCP。如需指定其他初始程序，使用 `make runuefi CMDLINE='init=/bin/sh net=dhcp'`，将其中的 `/bin/sh` 换成目标路径。
 
 在用户 shell 中运行以下命令。前两条不需要外部服务，第三条检查 QEMU 的虚拟网关。
 

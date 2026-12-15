@@ -7,6 +7,9 @@
 #include "string.h"
 #include "dirent.h"
 #include "vfs.h"
+#include "mount.h"
+#include "fs_runtime.h"
+#include "shell_state.h"
 #include "fb.h"
 #include "fbcon.h"
 #include "shell_api.h"
@@ -53,8 +56,10 @@ int fd_close(file_t **table, int fd) {
     if (!table || fd < 0 || fd >= FD_MAX || !table[fd]) return -1;
     file_t *f = table[fd];
     table[fd] = NULL;
+    bool flush = f->refcount == 1 && f->node.type == VFS_TYPE_FILE &&
+                 (f->flags & (3u | O_CREAT)) && !f->shared;
     file_put(f);
-    return 0;
+    return flush && !buffer_sync() ? -EIO : 0;
 }
 
 void file_put(file_t *f) {
@@ -141,7 +146,12 @@ static bool path_split_parent(const char *path, vfs_node_t *out_parent,
     for (const char *p = name; *p; p++) {
         if (++nlen >= name_cap) return false;
     }
-    if (nlen == 0) return false;
+    if (nlen == 0 || !strcmp(name, ".") || !strcmp(name, "..")) return false;
+    char canonical[SHELL_CWD_PATH_MAX];
+    strcpy(canonical, current_task->cwd_path);
+    if (!vfs_update_cwd_path(canonical, path)) return false;
+    mount_entry_t *mount = vfs_mount_lookup(canonical);
+    if (mount && !strcmp(mount->mountpoint, canonical)) return false;
     memcpy(out_name, name, nlen + 1);
 
     if (slash == path) {
@@ -174,7 +184,7 @@ int do_open(const char *path, uint32_t flags) {
         char name[VFS_NAME_MAX + 1];
         if (!path_split_parent(path, &parent, name, sizeof(name))) return -1;
         if (!vfs_create(&parent, name, &node)) return -1;
-    }
+    } else if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
 
     /* Allow opening regular files, directories and character devices */
     if (node.type != VFS_TYPE_FILE && node.type != VFS_TYPE_DIR &&
@@ -287,9 +297,10 @@ int do_pipe(int pipefd[2]) {
 
 int do_close(int fd) {
     if (!current_task) return -1;
-    if (fd_close(current_task->fd_table, fd) < 0) return -1;
+    int result = fd_close(current_task->fd_table, fd);
+    if (result == -1) return -1;
     current_task->close_on_exec[fd] = false;
-    return 0;
+    return result;
 }
 
 int do_stat(const char *path, struct stat *statbuf) {
@@ -299,6 +310,10 @@ int do_stat(const char *path, struct stat *statbuf) {
 
     memset(statbuf, 0, sizeof(*statbuf));
     statbuf->st_dev = 0;
+    for (uint32_t i = 0; i < vfs_mount_count(); i++) {
+        const mount_entry_t *m = vfs_mount_get(i);
+        if (m && m->fs == node.fs) { statbuf->st_dev = i + 1; break; }
+    }
     statbuf->st_ino = node.internal_id;
     statbuf->st_mode = node.mode;
     statbuf->st_nlink = 1;
@@ -374,7 +389,71 @@ int do_mkdir(const char *path) {
 
     vfs_node_t out;
     if (!vfs_mkdir(&parent, name, &out)) return -1;
-    return 0;
+    return buffer_sync() ? 0 : -EIO;
+}
+
+/* File descriptions cache inode numbers, and tasks cache absolute directory
+ * names. Don't recycle a referenced inode or invalidate a working directory. */
+static bool busy(const vfs_node_t *node, const char *path, bool destroying) {
+    char absolute[SHELL_CWD_PATH_MAX];
+    strcpy(absolute, current_task->cwd_path);
+    if (!vfs_update_cwd_path(absolute, path)) return true;
+    int length = strlen(absolute);
+    for (unsigned i = 0; i < MAX_TASKS; i++) {
+        task_t *task = &tasks[i];
+        if (task->state == TASK_UNUSED || task->state == TASK_ZOMBIE) continue;
+        if (node->type == VFS_TYPE_DIR && !strncmp(task->cwd_path, absolute, length) &&
+            (!task->cwd_path[length] || task->cwd_path[length] == '/')) return true;
+        if (!destroying || !task->fd_table) continue;
+        for (unsigned j = 0; j < FD_MAX; j++) {
+            file_t *f = task->fd_table[j];
+            if (f && f->node.fs == node->fs && f->node.internal_id == node->internal_id) return true;
+        }
+    }
+    return false;
+}
+
+static int sync_change(int result) {
+    if (result) return result;
+    return buffer_sync() ? 0 : -EIO;
+}
+
+int do_remove(const char *path, bool directory) {
+    vfs_node_t parent, node;
+    char name[VFS_NAME_MAX + 1];
+    if (!vfs_resolve_path(path, &node)) return -ENOENT;
+    if (!path_split_parent(path, &parent, name, sizeof(name)) || parent.fs != node.fs) return -EBUSY;
+    if (!parent.fs->ops->remove) return -EROFS;
+    if (busy(&node, path, true)) return -EBUSY;
+    return sync_change(parent.fs->ops->remove(&parent, name, directory));
+}
+
+int do_rename(const char *old, const char *path) {
+    vfs_node_t from, to, node, target;
+    char source[VFS_NAME_MAX + 1], dest[VFS_NAME_MAX + 1];
+    if (!vfs_resolve_path(old, &node)) return -ENOENT;
+    if (!path_split_parent(old, &from, source, sizeof(source)) ||
+        !path_split_parent(path, &to, dest, sizeof(dest))) return -EINVAL;
+    if (from.fs != node.fs || to.fs != from.fs) return -EXDEV;
+    if (!from.fs->ops->rename) return -EROFS;
+    if (vfs_resolve_path(path, &target)) {
+        if (target.fs != to.fs) return -EBUSY;
+        if (target.internal_id == node.internal_id) return 0;
+        if (busy(&target, path, true)) return -EBUSY;
+    }
+    if (busy(&node, old, false)) return -EBUSY;
+    return sync_change(from.fs->ops->rename(&from, source, &to, dest));
+}
+
+int do_touch(const char *path, bool create) {
+    vfs_node_t node;
+    if (!vfs_resolve_path(path, &node)) {
+        if (!create) return -ENOENT;
+        int fd = do_open(path, O_WRONLY | O_CREAT | O_EXCL);
+        return fd < 0 ? -EACCES : do_close(fd);
+    }
+    if (!node.fs->ops->touch) return -EROFS;
+    return sync_change(node.fs->ops->touch(node.internal_id) ? 0 : -EIO);
 }
 
 static void *heap_brk = NULL;
@@ -420,6 +499,7 @@ int do_kill(int pid, int sig) {
     }
     if (!t) return -1;
 
+    if (pid == 1 && sig) return -EACCES;
     if (sig == 0) return 0; /* existence check */
 
     uint32_t handler = t->signal_handlers[sig];

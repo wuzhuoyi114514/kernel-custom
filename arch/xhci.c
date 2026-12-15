@@ -49,9 +49,12 @@ struct endpoint {
     uint16_t bytes, report_descriptor;
     uint8_t slot, dci, interface, protocol, interval, burst, mult;
     uint16_t mps, esit;
-    uint8_t active, pending, recover, hub, errors;
+    uint8_t active, pending, recover, hub, errors, bulk, completion;
     uint8_t leds, leds_synced, leds_disabled;
 };
+#ifdef AG_NATIVE64
+static struct endpoint *bulk_in, *bulk_out;
+#endif
 static struct ring cmd_ring;
 static struct device devices[MAX_SLOTS + 1];
 static struct endpoint endpoints[MAX_ENDPOINTS];
@@ -144,11 +147,15 @@ static void stop_controller(void) {
 }
 static bool map_mmio(uint32_t base, uint32_t size) {
     if (!base || !size || (uint64_t)base + size + 4095u >= 0x100000000ULL) return false;
+#ifdef AG_NATIVE64
+    return paging_map_mmio64(base, size);
+#else
     uint32_t end = (base + size + 4095u) & ~4095u;
     for (uint32_t address = base & ~4095u; address < end; address += 4096u)
         page_map(kernel_pd, address, address, PAGE_WRITE | PAGE_PCD | PAGE_PWT);
     paging_switch_directory(kernel_pd);
     return true;
+#endif
 }
 static void ring_init(struct ring *ring) {
     memset(ring, 0, sizeof(*ring)); ring->cycle = 1;
@@ -192,6 +199,10 @@ static void process_events(void) {
                 if (!ep->active || !ep->pending || ep->slot != slot || ep->dci != dci ||
                     entry->hi || entry->lo != ep->target) continue;
                 ep->pending = 0;
+                if (ep->bulk) {
+                    ep->completion = (cc == 1 && !remaining) ? 1 : 2;
+                    break;
+                }
                 if ((cc == 1 || cc == 13) && remaining <= ep->bytes) {
                     ep->errors = 0;
                     if (ep->hub) devices[slot].scan = 1;
@@ -326,12 +337,15 @@ static int control_optional(uint32_t slot, uint8_t request_type, uint8_t request
 }
 static void remove_device(uint32_t slot) {
     if (!slot || !devices[slot].used) return;
+#ifdef AG_NATIVE64
+    if (bulk_in && bulk_in->slot == slot) bulk_in = bulk_out = NULL;
+#endif
     for (uint32_t child = 1; child <= max_slots; child++)
         if (devices[child].used && devices[child].parent == slot) remove_device(child);
     for (uint32_t i = 0; i < MAX_ENDPOINTS; i++) {
         struct endpoint *ep = &endpoints[i];
         if (ep->slot != slot) continue;
-        if (ep->active && !ep->hub) usb_hid_release(&ep->hid);
+        if (ep->active && !ep->hub && !ep->bulk) usb_hid_release(&ep->hid);
         ep->active = 0;
     }
     /* Disable Slot retires outstanding TDs before rings can be reused. */
@@ -379,6 +393,21 @@ static int parse_configuration(uint32_t slot, uint32_t total) {
         } else if (type == 0x21 && size >= 9 && cls == 3 && !alternate) {
             for (uint32_t j = 0; j < d[5] && 6u + j * 3u + 3u <= size; j++)
                 if (d[6 + j * 3] == 0x22) report_length = d[7 + j * 3] | (uint16_t)d[8 + j * 3] << 8;
+#ifdef AG_NATIVE64
+        } else if (type == 5 && size >= 7 && !alternate && cls == 8 && subclass == 6 &&
+                   protocol == 0x50 && (d[3] & 3u) == 2) {
+            uint16_t mps = d[4] | (uint16_t)d[5] << 8;
+            if (!(d[2] & 15) || !mps || mps > 1024) return -1;
+            struct endpoint *ep = new_endpoint(slot);
+            if (!ep) return -1;
+            ep->dci = (d[2] & 15u) * 2 + (d[2] >> 7);
+            for (unsigned i = 0; i < MAX_ENDPOINTS; i++)
+                if (&endpoints[i] != ep && endpoints[i].slot == slot && endpoints[i].dci == ep->dci) return -1;
+            ep->interface = interface;
+            ep->bulk = 1;
+            ep->bytes = ep->mps = mps;
+            last = NULL; /* Single burst, no streams. */
+#endif
         } else if (type == 5 && size >= 7 && !alternate && !have_endpoint &&
                    (cls == 3 || cls == 9) && (d[2] & 0x80u) && (d[3] & 3u) == 3) {
             uint32_t mps = (d[4] | (uint16_t)d[5] << 8) & 0x7FFu;
@@ -426,29 +455,9 @@ static int setup_hub(uint32_t slot) {
 }
 static bool setup_hid_endpoint(struct endpoint *ep) {
     uint32_t slot = ep->slot;
-    bool boot = ep->protocol == 1 || ep->protocol == 2;
-    usb_hid_init(&ep->hid, ep->protocol);
-    int parsed = 0;
-    if (ep->report_descriptor && ep->report_descriptor <= sizeof(hid_descriptor)) {
-        int n = control_optional(slot, 0x81, 6, 0x2200, ep->interface,
-                                 ep->report_descriptor, hid_descriptor);
-        if (n == ep->report_descriptor) parsed = usb_hid_parse_descriptor(&ep->hid, hid_descriptor, n);
-    }
-    if (!running) return false;
-    if (parsed && boot && control_optional(slot, 0x21, 11, 1, ep->interface, 0, NULL) < 0)
-        parsed = 0;
-    if (!parsed) {
-        if (!boot || !running || control_optional(slot, 0x21, 11, 0, ep->interface, 0, NULL) < 0)
-            return false;
-        /* A parsed report layout cannot decode boot reports. Reset it only
-         * after the device has accepted the boot-protocol switch. */
-        usb_hid_init(&ep->hid, ep->protocol);
-        dbg_info_kv("xhci", "using boot HID interface", ep->interface);
-    }
-    if (ep->hid.report_bytes > sizeof(ep->report)) return false;
+    if (!usb_hid_configure(&ep->hid, ep->protocol, ep->interface, ep->report_descriptor,
+                           sizeof(ep->report), slot, control_optional, hid_descriptor)) return false;
     if (ep->bytes < ep->hid.report_bytes) ep->bytes = ep->hid.report_bytes;
-    /* Idle is optional. Repetition is driven by host elapsed time. */
-    (void)control_optional(slot, 0x21, 10, 0, ep->interface, 0, NULL);
     return running;
 }
 static uint32_t enumerate_device(uint32_t root, uint32_t parent, uint32_t parent_port,
@@ -515,7 +524,7 @@ static uint32_t enumerate_device(uint32_t root, uint32_t parent, uint32_t parent
         if (ep->hub) {
             stage = "hub setup";
             if (setup_hub(slot)) goto fail;
-        } else {
+        } else if (!ep->bulk) {
             stage = "HID setup";
             if (!setup_hid_endpoint(ep)) { ep->slot = 0; continue; }
         }
@@ -536,7 +545,8 @@ static uint32_t enumerate_device(uint32_t root, uint32_t parent, uint32_t parent
         input_ctx(0)[1] |= 1u << ep->dci;
         uint32_t *ctx = input_ctx(ep->dci + 1u);
         ctx[0] = (uint32_t)ep->interval << 16 | (uint32_t)ep->mult << 8;
-        ctx[1] = (3u << 1) | (7u << 3) | ((uint32_t)ep->burst << 8) | ((uint32_t)ep->mps << 16);
+        uint32_t type = ep->bulk ? ((ep->dci & 1) ? 6u : 2u) : 7u;
+        ctx[1] = (3u << 1) | (type << 3) | ((uint32_t)ep->burst << 8) | ((uint32_t)ep->mps << 16);
         ctx[2] = (uint32_t)(uintptr_t)ep->ring.trbs | 1u;
         ctx[4] = ep->bytes | ((uint32_t)ep->esit << 16);
     }
@@ -689,7 +699,7 @@ static void scan_ports(void) {
 static void service_endpoints(void) {
     for (uint32_t i = 0; i < MAX_ENDPOINTS && running && !controller_fault; i++) {
         struct endpoint *ep = &endpoints[i];
-        if (!ep->active || ep->pending || ep->recover) continue;
+        if (!ep->active || ep->bulk || ep->pending || ep->recover) continue;
         ep->pending = 1;
         ep->target = ring_put(&ep->ring, (uint32_t)(uintptr_t)ep->report, 0, ep->bytes,
                               TRB_TYPE(1) | (1u << 5) | (1u << 2));
@@ -717,19 +727,12 @@ static void service_keyboard_leds(void) {
         struct endpoint *ep = &endpoints[i];
         if (!ep->active || ep->hub || !ep->hid.has_keyboard || ep->leds_disabled ||
             (ep->leds_synced && ep->leds == leds)) continue;
-        for (uint32_t report = 0; report < ep->hid.led_count && running; report++) {
-            uint32_t bytes = usb_hid_led_report(&ep->hid, report, leds, led_report, sizeof(led_report));
-            if (!bytes) continue;
-            uint16_t value = 0x200u | ep->hid.leds[report].id;
-            if (control_optional(ep->slot, 0x21, 9, value, ep->interface, bytes, led_report) < 0) {
-                /* LEDs are optional: a STALL must leave keyboard input usable.
-                 * EP0 recovery is handled by control(), with no retry flood. */
-                ep->leds_disabled = 1;
-                dbg_warn("xhci", "keyboard LED output unavailable");
-                break;
-            }
-            dbg_info_kv("xhci", "keyboard LEDs", leds);
-        }
+        int sent = usb_hid_set_leds(&ep->hid, leds, ep->interface, ep->slot,
+                                    control_optional, led_report);
+        if (sent < 0) {
+            ep->leds_disabled = 1;
+            dbg_warn("xhci", "keyboard LED output unavailable");
+        } else if (sent) dbg_info_kv("xhci", "keyboard LEDs", leds);
         ep->leds = leds; ep->leds_synced = 1;
     }
 }
@@ -740,7 +743,7 @@ void xhci_tick(uint32_t ms) {
     /* Only bounded event handling/submission in interrupt context. */
     process_events();
     for (uint32_t i = 0; i < MAX_ENDPOINTS; i++)
-        if (endpoints[i].active && !endpoints[i].hub) usb_hid_tick(&endpoints[i].hid, ms);
+        if (endpoints[i].active && !endpoints[i].hub && !endpoints[i].bulk) usb_hid_tick(&endpoints[i].hid, ms);
     service_endpoints();
     busy = 0;
 }
@@ -765,6 +768,8 @@ void xhci_poll(void) {
 }
 void xhci_input_status(struct usb_input_status *status) {
     if (!status) return;
+    status->uhci = status->ohci = status->ehci = 0;
+    status->xhci = !!running;
     status->running = running;
     status->error = input_error;
     status->error_detail = input_error_detail;
@@ -940,3 +945,98 @@ unsupported:
     dbg_warn("xhci", "unsupported controller configuration or initialization timeout");
     busy = 0;
 }
+
+#ifdef AG_NATIVE64
+/* Mass Storage Bulk-Only Transport. LUN 0, bounded single-TRB transfers.
+ * Keep the bounce page pinned even on timeout. Never reconnect a mounted
+ * volume to a different device after detach or a transport failure. */
+#include <disk.h>
+#include <usb_root.h>
+static _Alignas(4096) uint8_t bot_page[4096];
+static uint32_t bot_tag, bot_first, bot_last;
+static bool bot_dirty, bot_failed;
+static bool bulk_transfer(struct endpoint *ep, unsigned size) {
+    ep->pending = 1;
+    ep->completion = 0;
+    ep->target = ring_put(&ep->ring, (uintptr_t)bot_page, 0, size, TRB_TYPE(1) | 32 | 4);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    wr(doorbells + ep->slot * 4, ep->dci);
+    for (unsigned i = 0; i < 2000000 && running && !controller_fault; i++) {
+        process_events();
+        if (!ep->pending && ep->completion == 1) return true;
+        if (!ep->pending) break;
+        __asm__ volatile("pause");
+    }
+    return false;
+}
+static bool scsi(uint8_t op_code, uint32_t lba, void *buf, uint32_t size, bool write) {
+    if (!running || busy || bot_failed || !bulk_in || !bulk_out || size > sizeof(bot_page)) return false;
+    struct __attribute__((packed)) {
+        uint32_t magic, tag, size;
+        uint8_t flags, lun, length, cdb[16];
+    } cbw = {0x43425355, ++bot_tag, size, write ? 0 : 128, 0, op_code == 3 ? 6 : 10, {op_code}};
+    uint32_t address = __builtin_bswap32(lba);
+    memcpy(cbw.cdb + 2, &address, 4);
+    if (op_code == 3) cbw.cdb[4] = size;
+    if (op_code == 0x28 || op_code == 0x2a) cbw.cdb[8] = size / 512;
+    busy = 1;
+    memcpy(bot_page, &cbw, sizeof(cbw));
+    bool ok = bulk_transfer(bulk_out, sizeof(cbw));
+    if (ok && size) {
+        if (write) memcpy(bot_page, buf, size);
+        ok = bulk_transfer(write ? bulk_out : bulk_in, size);
+        if (ok && !write) memcpy(buf, bot_page, size);
+    }
+    uint32_t csw[3];
+    if (ok) ok = bulk_transfer(bulk_in, 13);
+    memcpy(csw, bot_page, sizeof(csw));
+    busy = 0;
+    if (!ok || csw[0] != 0x53425355 || csw[1] != bot_tag || bot_page[12] > 1) bot_failed = true;
+    return !bot_failed && !csw[2] && !bot_page[12];
+}
+static bool bot_read(uint32_t lba, void *data, uint32_t count) {
+    return scsi(0x28, lba, data, count * 512, false);
+}
+bool usb_disk_init(void) {
+    if (bulk_in) return true;
+    /* Select a labelled raw, MBR or GPT ext2 volume. The ESP can share
+     * its USB device with the root. The filesystem validates the superblock. */
+    for (unsigned i = 0; i < MAX_ENDPOINTS; i++) {
+        struct endpoint *in = &endpoints[i];
+        if (!in->active || !in->bulk || !(in->dci & 1)) continue;
+        for (unsigned j = 0; j < MAX_ENDPOINTS; j++) {
+            struct endpoint *out = &endpoints[j];
+            if (!out->active || !out->bulk || (out->dci & 1) || in->slot != out->slot ||
+                in->interface != out->interface) continue;
+            bulk_in = in; bulk_out = out;
+            uint32_t capacity[2];
+            uint8_t data[512];
+            if (!scsi(0x25, 0, capacity, 8, false)) {
+                if (!scsi(3, 0, data, 18, false) || !scsi(0x25, 0, capacity, 8, false)) continue;
+            }
+            bot_last = __builtin_bswap32(capacity[0]);
+            struct usb_root_range root;
+            if (__builtin_bswap32(capacity[1]) == 512 && bot_last >= 3 &&
+                usb_root_find(bot_read, bot_last, &root)) {
+                bot_first = root.first;
+                bot_last = root.count - 1;
+                dbg_info_kv("xhci", "USB root partition LBA", bot_first);
+                return true;
+            }
+        }
+    }
+    bulk_in = bulk_out = NULL;
+    return false;
+}
+bool usb_disk_io(uint32_t lba, void *buf, uint32_t n, bool write) {
+    if (!buf || !n || n > 8 || lba > bot_last || n - 1 > bot_last - lba) return false;
+    if (!scsi(write ? 0x2a : 0x28, bot_first + lba, buf, n * 512, write)) return false;
+    if (write) bot_dirty = true;
+    return true;
+}
+bool usb_disk_sync(void) {
+    if (bot_dirty && !scsi(0x35, 0, NULL, 0, true)) return false;
+    bot_dirty = false;
+    return !bot_failed && bulk_in;
+}
+#endif

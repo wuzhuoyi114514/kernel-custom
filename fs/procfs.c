@@ -89,6 +89,7 @@ static const char *state_name(task_state_t state) {
     case TASK_RUNNING: return "running";
     case TASK_WAITING: return "waiting";
     case TASK_UNINTERRUPTIBLE: return "blocked";
+    case TASK_INIT_WAIT: return "sleep";
     case TASK_ZOMBIE: return "zombie";
     default: return "unused";
     }
@@ -112,7 +113,7 @@ static void mount_field(struct report *out, const char *text) {
 static void render(uint32_t id, struct report *out) {
     switch (id) {
     case PROC_VERSION:
-        emit(out, "Antigravity OS 0.1 i386\n");
+        emit(out, "AkaOS 0.1 i386\n");
         break;
     case PROC_UPTIME: {
         /* Both words are updated by IRQ0. This reader is reached through
@@ -141,7 +142,8 @@ static void render(uint32_t id, struct report *out) {
         for (uint32_t i = 0; i < vfs_mount_count(); i++) {
             const mount_entry_t *mount = vfs_mount_get(i);
             if (!mount || !mount->used) continue;
-            emit(out, "none ");
+            mount_field(out, *mount->source ? mount->source : "none");
+            emit(out, " ");
             mount_field(out, mount->mountpoint);
             emit(out, " ");
             mount_field(out, mount->type->name);
@@ -188,12 +190,16 @@ static void render(uint32_t id, struct report *out) {
     case PROC_INPUT: {
         /* Topology enumeration remains in process context; a status read
          * includes devices discovered after the initial boot snapshot. */
-        xhci_poll();
+        usb_poll();
         struct usb_input_status usb;
         struct keyboard_status keyboard;
-        xhci_input_status(&usb);
+        usb_input_status(&usb);
         keyboard_get_status(&keyboard);
         emit(out, usb.running ? "USBController: running\n" : "USBController: unavailable\n");
+        field(out, "UHCI: ", usb.uhci, "\n");
+        field(out, "OHCI: ", usb.ohci, "\n");
+        field(out, "EHCI: ", usb.ehci, "\n");
+        field(out, "xHCI: ", usb.xhci, "\n");
         field(out, "USBKeyboards: ", usb.keyboards, "\n");
         field(out, "USBMice: ", usb.mice, "\n");
         field(out, "PS2Initialized: ", keyboard.ps2_initialized, "\n");

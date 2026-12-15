@@ -1,52 +1,216 @@
-#include <stdint.h>
+#include "kernel.h"
+#include <fb.h>
+#include <disk.h>
+#include <net.h>
+#include <fbcon.h>
+#include <keyboard.h>
+#include <usb.h>
+#include <stdarg.h>
 
-#define COM1 0x3F8
-
-static inline void outb(uint16_t port, uint8_t value) {
-    __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
+void *memcpy(void *d, const void *s, size_t n) {
+    void *p = d;
+    __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n)::"memory");
+    return p;
+}
+void *memset(void *d, int x, size_t n) {
+    void *p = d;
+    __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(x) : "memory");
+    return p;
+}
+int memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *x = a, *y = b;
+    for (size_t i = 0; i < n; i++)
+        if (x[i] != y[i]) return x[i] - y[i];
+    return 0;
+}
+void outb(uint16_t port, uint8_t val) {
+    __asm__ volatile("outb %0,%1" ::"a"(val), "Nd"(port));
+}
+void outw(uint16_t port, uint16_t val) {
+    __asm__ volatile("outw %0,%1" ::"a"(val), "Nd"(port));
+}
+uint8_t inb(uint16_t port) {
+    uint8_t v;
+    __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+#define COM 0x3f8
+void serial_putc(char c) {
+    for (unsigned n = 0; n < 100000; n++) {
+        if (inb(COM + 5) & 32) {
+            outb(COM, c);
+            return;
+        }
+    }
+}
+void serial_puts(const char *s) {
+    while (*s)
+        serial_putc(*s++);
+}
+void console_bytes(const char *s, unsigned n) {
+    if (g_fb_ready) fbcon_write(s, n);
+    for (unsigned i = 0; i < n; i++) {
+        if (s[i] == '\n') serial_putc('\r');
+        serial_putc(s[i]);
+    }
+}
+void console_write(const char *s) {
+    console_bytes(s, strlen(s));
 }
 
-static inline uint8_t inb(uint16_t port) {
-    uint8_t value;
-    __asm__ volatile ("inb %1, %0" : "=a"(value) : "Nd"(port));
-    return value;
+/* Integer arguments to %u and %x are uint64_t. */
+static int render(char *s, size_t cap, const char *fmt, va_list args) {
+    size_t n = 0;
+    if (!cap) return 0;
+    while (*fmt && n < cap - 1) {
+        if (*fmt != '%') {
+            s[n++] = *fmt++;
+            continue;
+        }
+        fmt++;
+        if (*fmt == 's') {
+            const char *p = va_arg(args, const char *);
+            while (*p && n < cap - 1)
+                s[n++] = *p++;
+        } else {
+            char buf[24];
+            unsigned i = 0, base = *fmt == 'x' ? 16 : 10;
+            uint64_t v = va_arg(args, uint64_t);
+            do {
+                buf[i++] = "0123456789abcdef"[v % base];
+                v /= base;
+            } while (v);
+            while (i && n < cap - 1)
+                s[n++] = buf[--i];
+        }
+        if (*fmt) fmt++;
+    }
+    s[n] = 0;
+    return n;
+}
+int format(char *s, size_t n, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int len = render(s, n, fmt, args);
+    va_end(args);
+    return len;
+}
+void print(const char *fmt, ...) {
+    char msg[512];
+    va_list args;
+    va_start(args, fmt);
+    int n = render(msg, sizeof(msg), fmt, args);
+    va_end(args);
+    console_bytes(msg, n);
+}
+_Noreturn void panic64(const char *msg) {
+    print("PANIC %s\n", msg);
+    for (;;)
+        __asm__ volatile("cli; hlt");
 }
 
-static void serial_init(void) {
-    outb(COM1 + 1, 0x00);
-    outb(COM1 + 3, 0x80);
-    outb(COM1 + 0, 0x03);
-    outb(COM1 + 1, 0x00);
-    outb(COM1 + 3, 0x03);
-    outb(COM1 + 2, 0xC7);
-    outb(COM1 + 4, 0x0B);
+/* The native console polls i8042 and COM1 from the boot CPU's timer. */
+extern void mouse_handler(void);
+extern void keyboard_handler(void);
+void poll_input(void) {
+    usb_tick(1000 / HZ);
+    net_tick();
+    audio_tick();
+    for (int i = 0; i < 32; i++) {
+        uint8_t status = inb(0x64);
+        if (!(status & 1) || status == 255) break;
+        if (status & 32)
+            mouse_handler();
+        else
+            keyboard_handler();
+    }
+    for (int i = 0; i < 64 && (inb(COM + 5) & 1); i++) {
+        char c = inb(COM);
+        keyboard_buffer_push(c == '\r' ? '\n' : c);
+    }
+    /* Retry an input syscall periodically for process-context HID hotplug. */
+    if (keyboard_pending() || ticks % (HZ / 10) == 0) wake(WAIT_INPUT, NULL);
 }
 
-static void serial_putc(char c) {
-    uint32_t timeout = 1000000;
-    while (timeout-- && !(inb(COM1 + 5) & 0x20)) { }
-    if (timeout) outb(COM1, (uint8_t)c);
+_Noreturn void kmain64(uint64_t magic, struct multiboot_info *mb) {
+    outb(COM + 1, 0);
+    outb(COM + 3, 128);
+    outb(COM, 1);
+    outb(COM + 1, 0);
+    outb(COM + 3, 3);
+    outb(COM + 2, 0xc7);
+    outb(COM + 4, 11);
+    print("AkaOS native x86_64\n");
+    if (magic != 0x2badb002 || !mb) panic64("bad boot information");
+    memory_start(mb);
+    if ((mb->flags & (1 << 12)) && mb->framebuffer_bpp == 32 && mb->framebuffer_addr < max_phys &&
+        (uint64_t)mb->framebuffer_height * mb->framebuffer_pitch <=
+            max_phys - mb->framebuffer_addr) {
+        fb_set_rgb_order(mb->framebuffer_red_field_position == 0);
+        fb_init(mb->framebuffer_addr, mb->framebuffer_width, mb->framebuffer_height,
+                mb->framebuffer_pitch, 32);
+        fbcon_init();
+    }
+    keyboard_init();
+    mouse_init();
+    usb_init();
+    net_init(true);
+    audio_init();
+    gpu_init();
+    int drive = -1;
+    char init[PATH_LEN] = "/sbin/init";
+    if (mb->flags & 4) {
+        const char *p = (void *)(uintptr_t)mb->cmdline;
+        while (*p) {
+            while (*p && *p <= ' ')
+                p++;
+            if (!strncmp(p, "root=/dev/sd", 12) && (p[12] == 'a' || p[12] == 'b') && p[13] <= ' ')
+                drive = p[12] - 'a';
+            if (!strncmp(p, "root=/dev/nvme0n1", 17) && p[17] <= ' ') drive = DISK_NVME;
+            if (!strncmp(p, "root=/dev/usb0", 14) && p[14] <= ' ') drive = DISK_USB;
+            if (!strncmp(p, "init=", 5)) {
+                p += 5;
+                unsigned n = 0;
+                while (*p > ' ' && n < sizeof(init) - 1)
+                    init[n++] = *p++;
+                init[n] = 0;
+            }
+            while (*p > ' ')
+                p++;
+        }
+    }
+    fs_start(mb, drive);
+    cpu_start(mb);
+    kernel_lock(&cpus[0]);
+    start_init(init);
+    kernel_unlock();
+    idle(cpus[0].top);
 }
 
-static void serial_puts(const char *s) {
-    while (*s) serial_putc(*s++);
+/* Legacy PCI configuration, USB and ATA port I/O. */
+uint16_t inw(uint16_t port) {
+    uint16_t v;
+    __asm__ volatile("inw %1,%0" : "=a"(v) : "Nd"(port));
+    return v;
 }
-
-static void serial_hex(uint64_t value) {
-    static const char digits[] = "0123456789abcdef";
-    for (int shift = 60; shift >= 0; shift -= 4)
-        serial_putc(digits[(value >> shift) & 0xF]);
+uint32_t inl(uint16_t port) {
+    uint32_t v;
+    __asm__ volatile("inl %1,%0" : "=a"(v) : "Nd"(port));
+    return v;
 }
-
-__attribute__((noreturn))
-void kmain64(uint64_t multiboot_magic, uint64_t multiboot_info) {
-    __asm__ volatile ("cli");
-    serial_init();
-    serial_puts("Antigravity OS: entered native x86-64 kernel\r\n");
-    serial_puts("Multiboot magic: 0x");
-    serial_hex(multiboot_magic);
-    serial_puts("\r\nMultiboot info: 0x");
-    serial_hex(multiboot_info);
-    serial_puts("\r\n");
-    for (;;) __asm__ volatile ("hlt");
+void outl(uint16_t port, uint32_t val) {
+    __asm__ volatile("outl %0,%1" ::"a"(val), "Nd"(port));
+}
+void insw(uint16_t port, void *p, uint32_t n) {
+    __asm__ volatile("rep insw" : "+D"(p), "+c"(n) : "d"(port) : "memory");
+}
+void outsw(uint16_t port, const void *p, uint32_t n) {
+    __asm__ volatile("rep outsw" : "+S"(p), "+c"(n) : "d"(port) : "memory");
+}
+void *memmove(void *d, const void *s, size_t n) {
+    if ((uintptr_t)d <= (uintptr_t)s) return memcpy(d,s,n);
+    uint8_t *target=d;
+    const uint8_t *source=s;
+    while (n) { n--; target[n]=source[n]; }
+    return d;
 }

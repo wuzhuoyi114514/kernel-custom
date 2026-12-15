@@ -69,6 +69,15 @@ void vga_update_cursor() {
     outb(0x3D5, (uint8_t)((pos >> 8) & 0xFF));
 }
 
+int vga_move_cursor(unsigned col, unsigned row) {
+    if (fb_is_ready()) return fbcon_move_cursor(col, row);
+    if (col >= VGA_WIDTH || row >= VGA_HEIGHT) return -1;
+    cursor_x = col;
+    cursor_y = row;
+    vga_update_cursor();
+    return 0;
+}
+
 /**
  * 2. 滚屏函数：当写满 25 行时，整个屏幕往上推一行
  */

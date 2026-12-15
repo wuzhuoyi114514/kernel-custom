@@ -14,6 +14,7 @@ struct keyboard_status {
     uint32_t usb_scancodes;
 };
 void keyboard_get_status(struct keyboard_status *status);
+int keyboard_pending(void);
 char keyboard_buffer_pop(void);
 int keyboard_take_interrupt(void);
 int  keyboard_buffer_push(char c);

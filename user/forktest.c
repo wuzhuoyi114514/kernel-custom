@@ -18,9 +18,9 @@ static int test_fork_execve(void) {
     pid_t pid = fork();
     if (pid < 0) { putstr(1, "FAIL (fork)\n"); return 1; }
     if (pid == 0) {
-        char *argv[] = { "hello.elf", NULL };
+        char *argv[] = { "hello", NULL };
         char *envp[] = { NULL };
-        execve("./hello.elf", argv, envp);
+        execve("/usr/bin/hello", argv, envp);
         putstr(1, "FAIL (execve returned)\n");
         exit(1);
     }

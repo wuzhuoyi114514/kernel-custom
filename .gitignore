@@ -1,2 +1,24 @@
-# Keep the large local QEMU trace out of Git. The uploaded snapshot is qemu.log.gz.
-/qemu.log
+# Build trees and EFI / GRUB staging directories
+/build/
+/esp/
+/esp64/
+/iso/
+*.o
+*.obj
+*.d
+*.elf
+*.bin
+*.ii
+
+# Local boot images, writable disks and backups
+*.img
+*.iso
+*.bak
+/cmdline.txt
+/bash
+
+# Emulator traces and host tool caches
+*.log
+*.log.gz
+__pycache__/
+*.py[cod]

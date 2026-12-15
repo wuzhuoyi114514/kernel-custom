@@ -30,6 +30,9 @@ typedef struct {
 static bc_entry_t g_bc[BC_ENTRIES];
 static uint32_t   g_bc_age = 0;
 static bool       g_bc_init = false;
+/* A failed dirty eviction loses the new write. A later successful retry of
+ * the old block must not make close/sync report success for that write. */
+static bool       g_write_lost;
 
 static bc_entry_t *bc_lookup(uint32_t block_id) {
     for (uint32_t i = 0; i < BC_ENTRIES; i++) {
@@ -97,6 +100,7 @@ bool bc_read_block(uint32_t block_id, uint8_t *buf) {
 
     e = bc_victim();
     bc_flush_entry(e);
+    if (e->dirty) return false;
 
     uint32_t sectors = g_block_size / 512;
     uint32_t lba = block_id * sectors;
@@ -122,18 +126,8 @@ bool bc_write_block(uint32_t block_id, const uint8_t *buf) {
     if (!e) {
         e = bc_victim();
         bc_flush_entry(e);
-        e->valid = false; /* read the fresh copy below */
-    }
-
-    /* Read-modify-write: only the bytes the caller supplied are replaced. */
-    if (!e->valid) {
-        uint32_t sectors = g_block_size / 512;
-        uint32_t lba = block_id * sectors;
-        if (!disk_read_ex(g_root_drive, ext2_start_lba + lba, e->data, sectors)) {
-            dbg_kv("bc", "write read-back failed block", block_id);
-            e->valid = false;
-            return false;
-        }
+        if (e->dirty) { g_write_lost = true; return false; }
+        /* Callers supply a complete 1 KiB block, including zero-filled holes. */
         e->block_id = block_id;
         e->valid = true;
     }
@@ -151,5 +145,5 @@ bool buffer_sync(void) {
         bc_flush_entry(&g_bc[i]);
         if (g_bc[i].dirty) ok = false;
     }
-    return ok && disk_sync();
+    return ok && disk_sync() && !g_write_lost;
 }

@@ -10,6 +10,10 @@ struct client {
     struct stream input;
     uint32_t registry, bound[GLOBAL_COUNT], surface, xdg, toplevel, pool, buffer;
     uint32_t pending_frame, frame, configure;
+#ifdef __x86_64__
+    unsigned keyboard, pointer;
+    bool minimized, entered, hovered;
+#endif
     bool configured, attached, detach, mapped, dirty;
     char title[40];
     int x, y, width, height;
@@ -19,6 +23,9 @@ struct client {
 
 static unsigned serial;
 static bool new_id(struct client *c, unsigned id) {
+#ifdef __x86_64__
+    if (id == c->keyboard || id == c->pointer) return false;
+#endif
     if (id <= 1 || id >= 0xff000000 || id == c->registry || id == c->surface ||
         id == c->xdg || id == c->toplevel || id == c->buffer || id == c->pool ||
         id == c->pending_frame || id == c->frame) return false;
@@ -55,6 +62,9 @@ static bool bind_global(struct client *c, uint32_t *p, unsigned n) {
     unsigned index = p[2] - 1, id = p[n-1];
     const char *name = get_string(p + 3, n - 5);
     if (!name || strcmp(name, globals[index]) || !create_id(c, &c->bound[index], id)) return false;
+#ifdef __x86_64__
+    if (index == SEAT) return SEND(c->input.fd, id, 0, 3);
+#endif
     return index != SHM || (SEND(c->input.fd, id, 0, ARGB8888) && SEND(c->input.fd, id, 0, XRGB8888));
 }
 
@@ -136,6 +146,17 @@ static bool dispatch(struct client *c, unsigned n) {
         if (op == 1) return announce(c, p[2]);
         return op == 0 && new_id(c, p[2]) && SEND(fd, p[2], 0, ++serial) && SEND(fd, 1, 1, p[2]);
     }
+#ifdef __x86_64__
+    if (id == c->bound[SEAT] && n == 3) {
+        if (!op) return create_id(c, &c->pointer, p[2]);
+        if (op != 1 || !create_id(c, &c->keyboard, p[2])) return false;
+        int keymap = sys_memfd_create(1);
+        if (keymap < 0) return false;
+        bool ok = !sys_send_fd(fd, keymap) && SEND(fd, c->keyboard, 0, 0, 0);
+        sys_close(keymap);
+        return ok;
+    }
+#endif
     if (id == c->registry) return op == 0 && bind_global(c, p, n);
     if (id == c->bound[COMPOSITOR]) return op == 0 && n == 3 && create_id(c, &c->surface, p[2]);
     if (id == c->bound[SHM]) return op == 0 && n == 4 && create_pool(c, p[2], p[3]);

@@ -1,1 +1,0 @@
-  Device 0.1, Port 1, Speed 5000 Mb/s, Product QEMU USB MSD

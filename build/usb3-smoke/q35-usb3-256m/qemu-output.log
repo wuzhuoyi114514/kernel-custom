@@ -1,1 +1,0 @@
-qemu-system-x86_64: -device usb-kbd,bus=xhci.0,id=keyboard,usb_version=3: Invalid usb version 3 for usb hid device

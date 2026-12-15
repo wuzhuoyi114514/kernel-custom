@@ -27,16 +27,10 @@ static inline int atoi(const char *s) {
 
 static inline void *malloc(size_t size) {
     if (size == 0) size = 1;
-    size = (size + 3) & ~3;
-    static void *heap_ptr = 0;
-    if (!heap_ptr) heap_ptr = (void *)sys_brk(0);
-    void *ptr = heap_ptr;
-    heap_ptr = (char *)heap_ptr + size;
-    int cur_brk = sys_brk(0);
-    if ((int)(size_t)heap_ptr > cur_brk) {
-        sys_brk(heap_ptr);
-    }
-    return ptr;
+    if (size > INTPTR_MAX - 15) return NULL;
+    size = (size + 15) & ~(size_t)15;
+    void *ptr = sbrk(size);
+    return ptr == (void *)-1 ? NULL : ptr;
 }
 
 static inline void free(void *ptr) {

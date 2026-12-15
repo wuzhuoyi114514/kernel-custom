@@ -10,8 +10,14 @@
 #include <time.h>
 
 static const struct sockaddr_un display_addr = {AF_UNIX, "/tmp/wayland-compositor-0"};
+#ifdef __x86_64__
+#include "seat_keys.h"
+static const char *const globals[] = {"wl_compositor", "wl_shm", "xdg_wm_base", "wl_seat"};
+enum { COMPOSITOR, SHM, WM_BASE, SEAT, GLOBAL_COUNT };
+#else
 static const char *const globals[] = {"wl_compositor", "wl_shm", "xdg_wm_base"};
 enum { COMPOSITOR, SHM, WM_BASE, GLOBAL_COUNT };
+#endif
 enum { SURFACE_DESTROY, SURFACE_ATTACH, SURFACE_DAMAGE, SURFACE_FRAME, SURFACE_COMMIT = 6 };
 enum { ARGB8888, XRGB8888 };
 

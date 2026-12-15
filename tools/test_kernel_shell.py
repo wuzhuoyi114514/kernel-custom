@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boot the real kernel shell and verify line editing pixels and caret positions.
 
-The default image starts /sh.elf; this test exits it to exercise the kernel
+The default image starts /bin/sh. This test exits it to exercise the kernel
 shell, rather than the user shell's independent editor. All disks use snapshots.
 """
 
@@ -142,7 +142,7 @@ def run_case(args, memory):
     output.mkdir(parents=True, exist_ok=True)
     serial = output / "serial.log"
     serial.write_bytes(b"")
-    with tempfile.TemporaryDirectory(prefix="antigravity-shell-qmp-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="akaos-shell-qmp-") as temporary:
         qmp_path = Path(temporary) / "qmp.sock"
         command = [
             "qemu-system-x86_64", "-machine", "q35" if args.ps2 else "q35,i8042=off",
@@ -194,7 +194,7 @@ def run_case(args, memory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, default=REPO / "antigravity-efi.img")
+    parser.add_argument("--image", type=Path, default=REPO / "akaos-efi.img")
     parser.add_argument("--ovmf-code", type=Path, default=REPO / "ovmf/OVMF_CODE.4m.fd")
     parser.add_argument("--ovmf-vars", type=Path, default=REPO / "ovmf/OVMF_VARS.4m.fd")
     parser.add_argument("--output-dir", type=Path, default=REPO / "build/kernel-shell")

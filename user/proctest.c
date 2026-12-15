@@ -29,7 +29,7 @@ static int same_bytes(const char *a, const char *b, unsigned n) {
 
 static void test_reads(void) {
     int len = si_readfile("/proc/version", whole, sizeof(whole));
-    report("version identifies Antigravity", len > 0 && si_find(whole, "Antigravity") != 0);
+    report("version identifies AkaOS", len > 0 && si_find(whole, "AkaOS") != 0);
     int fd = sys_open("/proc/version", O_RDONLY);
     if (fd < 0) { report("open version", 0); return; }
     int n = read_chunks(fd, pieces, sizeof(pieces), 1);
@@ -188,7 +188,7 @@ static int current_task_listed(void) {
         p = decimal(p, &ppid);
         if (!p || *p++ != ' ') break;
         if (pid == (uint32_t)sys_getpid() && ppid == (uint32_t)sys_getppid()) {
-            const char *name = si_find(p, "proctest.elf");
+            const char *name = si_find(p, "proctest");
             const char *running = si_find(p, "running");
             const char *end = p;
             while (*end && *end != '\n') end++;
@@ -206,8 +206,8 @@ static void test_tasks_mounts_input(void) {
     report("mount list contains proc and dev", n > 0 && si_find(pieces, "/proc") && si_find(pieces, "/dev"));
     n = si_readfile("/proc/input", pieces, sizeof(pieces));
     uint32_t keyboards, mice, ps2;
-    int ok = n > 0 && si_field(pieces, "USBKeyboards:", &keyboards) == 0 && keyboards <= 32 &&
-             si_field(pieces, "USBMice:", &mice) == 0 && mice <= 32 &&
+    int ok = n > 0 && si_field(pieces, "USBKeyboards:", &keyboards) == 0 && keyboards <= 48 &&
+             si_field(pieces, "USBMice:", &mice) == 0 && mice <= 48 &&
              si_field(pieces, "PS2Initialized:", &ps2) == 0 && ps2 <= 1;
     report("input distinguishes native USB and PS2", ok && si_find(pieces, "USBController:") &&
            si_find(pieces, "PS2Scancodes:") && si_find(pieces, "CountScope:"));

@@ -21,7 +21,7 @@ static void draw_win0(int wid) {
     sys_wm_fill(wid, 0x00FFFFFF);
     struct wm_rect_args r = {wid, 0, 14, 180, 18, 0x00003366};
     sys_wm_rect(&r);
-    struct wm_puts_args p = {wid, 6, 16, "Antigravity OS", 0x00FFFFFF, 0x00003366};
+    struct wm_puts_args p = {wid, 6, 16, "AkaOS", 0x00FFFFFF, 0x00003366};
     sys_wm_puts(&p);
     p.x = 6; p.y = 40; p.text = "Tab: switch"; p.fg = 0; p.bg = 0x00FFFFFF;
     sys_wm_puts(&p);

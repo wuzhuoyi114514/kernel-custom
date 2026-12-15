@@ -12,6 +12,16 @@ extern uint32_t g_root_drive;
 /* The EFI loader can supply an ext2 image as a Multiboot module. Its RAM
  * copy stays available after firmware USB/disk services have shut down. */
 #define DISK_BOOT_DRIVE 2u
+#ifdef AG_NATIVE64
+#define DISK_NVME 3u
+#define DISK_USB 4u
+bool nvme_init(void);
+bool nvme_io(uint32_t, void *, uint32_t, bool);
+bool nvme_sync(void);
+bool usb_disk_init(void);
+bool usb_disk_io(uint32_t, void *, uint32_t, bool);
+bool usb_disk_sync(void);
+#endif
 bool disk_boot_module_init(uint32_t mb_magic, uint32_t mb_info_addr);
 
 bool disk_read(uint32_t lba, uint8_t *buffer, uint32_t sector_count);

@@ -11,6 +11,9 @@
 #define PAGE_SHARED   0x200u  /* software PTE bit, reference-counted shared file */
 #define PAGE_PWT      0x008u  /* Write-Through */
 #define PAGE_PCD      0x010u  /* Cache Disable */
+#ifdef AG_NATIVE64
+#define PHYSICAL_ALIAS (2UL << 39)
+#endif
 #define IDENTITY_MAP_BYTES (128u * 1024u * 1024u)
 
 /* 预留给用户态程序的固定地址区，便于当前内核直接加载执行 */
@@ -69,6 +72,7 @@ struct multiboot_info {
     uint8_t  framebuffer_blue_field_position;
     uint8_t  framebuffer_blue_mask_size;
     uint8_t  acpi_rsdp[36];
+    uint32_t ap_start_page; /* flag 30, EFI-reserved SIPI page */
 } __attribute__((packed));
 
 _Static_assert(offsetof(struct multiboot_info, acpi_rsdp) == 116, "RSDP handoff offset");
@@ -132,6 +136,9 @@ int paging_user_strlen(uint32_t *pd, const char *s, uint32_t limit);
 void page_map(uint32_t *pd, uint32_t vaddr, uint32_t paddr, uint32_t flags);
 
 extern uint32_t *kernel_pd;
+#ifdef AG_NATIVE64
+bool paging_map_mmio64(uint64_t base, uint64_t size);
+#endif
 
 void *memset(void *dst, int c, size_t n);
 void *memcpy(void *dst, const void *src, size_t n);

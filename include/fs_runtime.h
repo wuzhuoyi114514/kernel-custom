@@ -13,7 +13,7 @@ extern uint32_t ext2_start_lba;
 extern struct ext2_group_desc *fs_gdt;
 extern struct ext2_superblock *g_sb;
 
-void probe_ext2_partition(void);
+bool probe_ext2_partition(int requested_drive, struct ext2_superblock *sb);
 void fs_init(struct ext2_superblock *sb);
 void read_fs_block(uint32_t block_id, uint8_t *buffer);
 void write_fs_block(uint32_t block_id, const uint8_t *buffer);

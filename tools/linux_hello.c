@@ -1,4 +1,4 @@
-/* Build with the host's Linux i386 libc, without any Antigravity headers. */
+/* Build with the host's Linux i386 libc, without any AkaOS headers. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

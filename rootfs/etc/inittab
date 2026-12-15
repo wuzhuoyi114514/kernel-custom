@@ -1,0 +1,5 @@
+# id::action:/absolute/program arguments
+# Actions are sysinit, once, respawn and shutdown. Runlevels are empty.
+boot::sysinit:/bin/sh /etc/rcS
+console::respawn:/bin/sh
+halt::shutdown:/bin/sh /etc/rc.shutdown

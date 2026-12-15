@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--no-sanitize", action="store_true",
                         help="omit address/undefined sanitizers")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="antigravity-hid-") as directory:
+    with tempfile.TemporaryDirectory(prefix="akaos-hid-") as directory:
         temporary = Path(directory)
         # Only copy the tested module's public dependencies. Using -Iinclude
         # directly would shadow host libc with this OS's freestanding headers.

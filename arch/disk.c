@@ -33,6 +33,10 @@ bool disk_boot_module_init(uint32_t mb_magic, uint32_t mb_info_addr)
     /* The first module is a raw ext2 filesystem, with its superblock at
      * byte 1024. Read bytes to avoid alignment assumptions. */
     if (image[1024u + 56u] != 0x53 || image[1024u + 57u] != 0xEF) return false;
+#ifdef AG_NATIVE64
+    /* Low physical pages may be shadowed by a fixed-address Linux ELF. */
+    image += PHYSICAL_ALIAS;
+#endif
     g_boot_disk = image;
     g_boot_disk_sectors = bytes / 512u;
     dbg_kv("disk", "boot module sectors", g_boot_disk_sectors);
@@ -97,6 +101,10 @@ extern void outsw(uint16_t port, const void *addr, uint32_t count);
 /* Probe whether an ATA device responds on the given drive (0 or 1).
  * Status reads of 0xFF indicate no device on the bus. */
 bool disk_drive_present(uint32_t drive) {
+#ifdef AG_NATIVE64
+    if (drive == DISK_NVME) return nvme_init();
+    if (drive == DISK_USB) return usb_disk_init();
+#endif
     if (drive == DISK_BOOT_DRIVE) return g_boot_disk != 0;
     if (g_disk_ahci) {
         return drive < g_ahci_map_len;
@@ -110,6 +118,10 @@ bool disk_drive_present(uint32_t drive) {
 }
 
 bool disk_read_ex(uint32_t drive, uint32_t lba, uint8_t *buffer, uint32_t sector_count) {
+#ifdef AG_NATIVE64
+    if (drive == DISK_NVME) return nvme_io(lba, buffer, sector_count, false);
+    if (drive == DISK_USB) return usb_disk_io(lba, buffer, sector_count, false);
+#endif
     if (drive == DISK_BOOT_DRIVE) {
         if (!boot_disk_range(lba, sector_count) || (!buffer && sector_count)) return false;
         if (sector_count) memcpy(buffer, g_boot_disk + lba * 512u, sector_count * 512u);
@@ -191,6 +203,10 @@ bool disk_read(uint32_t lba, uint8_t *buffer, uint32_t sector_count) {
 }
 
 bool disk_write_ex(uint32_t drive, uint32_t lba, const uint8_t *buffer, uint32_t sector_count) {
+#ifdef AG_NATIVE64
+    if (drive == DISK_NVME) return nvme_io(lba, (void *)buffer, sector_count, true);
+    if (drive == DISK_USB) return usb_disk_io(lba, (void *)buffer, sector_count, true);
+#endif
     if (drive == DISK_BOOT_DRIVE) {
         if (!boot_disk_range(lba, sector_count) || (!buffer && sector_count)) return false;
         if (sector_count) memcpy(g_boot_disk + lba * 512u, buffer, sector_count * 512u);
@@ -284,6 +300,10 @@ static bool ata_wait_idle(void)
 
 bool disk_sync(void)
 {
+#ifdef AG_NATIVE64
+    if (g_root_drive == DISK_NVME) return nvme_sync();
+    if (g_root_drive == DISK_USB) return usb_disk_sync();
+#endif
     /* The EFI boot module is RAM. Only flush real disks we wrote to. */
     for (uint32_t drive = 0; drive < 2; drive++) {
         if (!needs_flush[drive]) continue;

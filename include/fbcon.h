@@ -21,6 +21,7 @@ void fbcon_invalidate(void);
 void fbcon_set_color(uint8_t fg, uint8_t bg);
 void fbcon_reset_color(void);
 void fbcon_print_hex(uint32_t val);
+int fbcon_move_cursor(unsigned col, unsigned row);
 void fbcon_update_cursor(void);
 /* Show the software underline only while a text reader waits for input. */
 void fbcon_set_cursor_visible(bool visible);

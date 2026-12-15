@@ -38,6 +38,7 @@ typedef struct file {
 #define O_WRONLY    0x0001
 #define O_RDWR      0x0002
 #define O_CREAT     0x0040
+#define O_EXCL      0x0080
 #define O_TRUNC     0x0200
 #define O_APPEND    0x0400
 
@@ -62,6 +63,9 @@ int     do_getcwd(char *buf, uint32_t size);
 int     do_chdir(const char *path);
 int     do_access(const char *pathname, int mode);
 int     do_mkdir(const char *path);
+int     do_remove(const char *path, bool directory);
+int     do_rename(const char *old, const char *path);
+int     do_touch(const char *path, bool create);
 int     do_kill(int pid, int sig);
 void   *do_signal(int signum, void *handler);
 int     do_getpid(void);

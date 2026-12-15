@@ -156,7 +156,7 @@ static bool devfs_lookup(vfs_node_t *parent, const char *name, vfs_node_t *out) 
             out->internal_id = i + 1;
             out->type        = VFS_TYPE_CHAR;
             out->size        = g_devices[i].size;
-            out->mode        = 0100666;
+            out->mode        = 0020666;
             strncpy(out->name, name, VFS_NAME_MAX);
             return true;
         }

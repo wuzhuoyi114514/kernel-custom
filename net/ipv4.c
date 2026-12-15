@@ -5,6 +5,16 @@
 #include "e1000.h"
 
 struct net_status net;
+#ifdef AG_NATIVE64
+const char *nic_name = "none";
+static bool (*nic_send)(const uint8_t *, unsigned) = e1000_send;
+static bool (*nic_link)(void) = e1000_link;
+static void (*nic_poll)(void (*)(const uint8_t *, unsigned)) = e1000_poll;
+#else
+#define nic_send e1000_send
+#define nic_link e1000_link
+#define nic_poll e1000_poll
+#endif
 static uint32_t ticks;
 static uint16_t ident;
 static const uint8_t broadcast[6] = {255,255,255,255,255,255};
@@ -39,7 +49,7 @@ static int transmit(const uint8_t *mac, unsigned type, unsigned size) {
     memcpy(frame + 6, net.mac, 6);
     put16(frame + 12, type);
     if (size < 46) memset(frame + 14 + size, 0, 46 - size);
-    if (!e1000_send(frame, size < 46 ? 60 : size + 14)) return -EAGAIN;
+    if (!nic_send(frame, size < 46 ? 60 : size + 14)) return -EAGAIN;
     net.tx++;
     return 0;
 }
@@ -197,19 +207,29 @@ void ip_configure(uint32_t ip, uint32_t mask, uint32_t gateway, uint32_t dns) {
 void net_init(bool dhcp) {
     net.enabled = dhcp;
     net.present = dhcp && e1000_init(net.mac);
+#ifdef AG_NATIVE64
+    if (net.present) nic_name = "e1000";
+    else if (dhcp && rtl8139_init(net.mac)) {
+        nic_name = "rtl8139";
+        nic_send = rtl8139_send;
+        nic_link = rtl8139_link;
+        nic_poll = rtl8139_poll;
+        net.present = true;
+    }
+#endif
 }
 
 void net_tick(void) {
     ticks++;
     if (net.present) {
-        bool up = e1000_link();
+        bool up = nic_link();
         if (up != net.link) {
             net.link = up;
             if (up) dhcp_start();
             else ip_configure(0, 0, 0, 0);
         }
         if (up) {
-            e1000_poll(receive);
+            nic_poll(receive);
             dhcp_tick();
         }
     }

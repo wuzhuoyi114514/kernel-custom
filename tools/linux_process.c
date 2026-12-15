@@ -1,4 +1,4 @@
-/* A Linux/glibc regression run inside Antigravity. No native ABI headers. */
+/* A Linux/glibc regression run inside AkaOS. No native ABI headers. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <elf.h>
@@ -33,7 +33,7 @@ static int rejected_image(const void *image, int length) {
 static int check_loader(void) {
     /* Start each case with the same valid, previously executed Linux ELF. */
     static union { Elf32_Ehdr eh; unsigned char bytes[16384]; } image;
-    int fd = open("/lxstart", O_RDONLY);
+    int fd = open("/usr/local/bin/lxstart", O_RDONLY);
     CHECK(fd >= 0);
     int n = read(fd, image.bytes, sizeof(image.bytes));
     CHECK(n > 0 && n < (int)sizeof(image.bytes) && !close(fd));
@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
     CHECK(check_loader() == 0);
     CHECK(syscall(9999) == -1 && errno == ENOSYS);
     CHECK(syscall(SYS_write, 1, 1, 4) == -1 && errno == EFAULT);
-    DIR *dir = opendir("/");
+    DIR *dir = opendir("/usr/local/bin");
     CHECK(dir);
     int found = 0;
     struct dirent *entry;
@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
     CHECK(read(fd, data, 1) == 1 && data[0] == 'a');
     CHECK(close(fd) == 0 && munmap(map + 4096, 4096) == 0);
     CHECK(syscall(SYS_write, 1, map + 4095, 2) == -1 && errno == EFAULT);
-    CHECK(syscall(SYS_execve, "/hello.elf", map + 4095, NULL) == -1 && errno == EFAULT);
+    CHECK(syscall(SYS_execve, "/usr/bin/hello", map + 4095, NULL) == -1 && errno == EFAULT);
     CHECK(tls == 23 && map[0] == 'X');
     int p[2];
     CHECK(pipe(p) == 0);
@@ -110,7 +110,7 @@ int main(int argc, char **argv) {
         CHECK(fcntl(17, F_SETFD, FD_CLOEXEC) == 0);
         char *args[] = {"lxproc", "child", NULL};
         char *env[] = {"CHECK=passed", NULL};
-        execve("/lxproc", args, env);
+        execve("/usr/local/bin/lxproc", args, env);
         return 2;
     }
     int status;
@@ -134,8 +134,8 @@ int main(int argc, char **argv) {
     pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
-        char *args[] = {"hello.elf", NULL};
-        execve("/hello.elf", args, NULL);
+        char *args[] = {"hello", NULL};
+        execve("/usr/bin/hello", args, NULL);
         return 3;
     }
     CHECK(sched_yield() == 0 && waitpid(pid, &status, 0) == pid && status == 0);

@@ -1,5 +1,5 @@
-#ifndef ANTIGRAVITY_NET_H
-#define ANTIGRAVITY_NET_H
+#ifndef AKAOS_NET_H
+#define AKAOS_NET_H
 
 #include <stdint.h>
 #include <stdbool.h>

@@ -1,4 +1,7 @@
 #include "task.h"
+#include <initctl.h>
+#include <panic.h>
+extern int native_init_active;
 #include "elf.h"
 #include "gdt.h"
 #include "memory.h"
@@ -159,6 +162,7 @@ static int create_task(uint32_t entry_point, uint32_t *page_directory, uint32_t 
     }
     t->pid = next_pid++;
     t->parent_pid = current_task ? (int)current_task->pid : 0;
+    t->init_owner = current_task ? (current_task->pid == 1 ? t->pid : current_task->init_owner) : 0;
     task_init_common(t, entry_point, page_directory, ustk);
     task_set_image(t, image);
     t->kernel_stack_top = (uint32_t)kstack + KERNEL_STACK_SIZE;
@@ -213,7 +217,8 @@ static void wake_waiter_of(task_t *child)
     if (!child->parent_pid) child->collected = true;
     for (int i = 0; i < MAX_TASKS; i++) {
         if (tasks[i].state != TASK_UNUSED && tasks[i].parent_pid == child->pid) {
-            tasks[i].collected = true;
+            tasks[i].parent_pid = native_init_active ? 1 : 0;
+            if (!native_init_active) tasks[i].collected = true;
         }
         if (tasks[i].state == TASK_WAITING &&
             tasks[i].pid == child->parent_pid &&
@@ -246,6 +251,7 @@ static void wake_waiter_of(task_t *child)
 void task_exit(uint32_t status)
 {
     if (current_task) {
+        if (current_task->pid == 1 && native_init_active) panic("PID 1 exited");
         current_task->exit_status = status;
         /* Close the task's file descriptors now (Linux 0.01 closes files on
            exit): this marks pipe ends closed and wakes blocked readers so
@@ -410,6 +416,7 @@ int do_fork(struct syscall_regs *regs)
     memset(t, 0, sizeof(task_t));
     t->pid = next_pid++;
     t->parent_pid = current_task->pid;
+    t->init_owner = current_task->pid == 1 ? t->pid : current_task->init_owner;
     task_init_common(t, current_task->entry_point, new_pd, current_task->user_stack_top);
     t->linux32 = current_task->linux32;
     /* glibc fork uses clone(SIGCHLD | CHILD_SETTID | CHILD_CLEARTID).
@@ -553,6 +560,16 @@ uint32_t do_schedule(void)
     }
 
     task_t *next = pick_next();
+    if (!next && native_init_active) {
+        if (have_fxsave && current_task)
+            __asm__ volatile("fxsave %0" : "=m"(current_task->fp_state));
+        current_task = NULL;
+        paging_switch_directory(kernel_pd);
+        do {
+            __asm__ volatile("sti; hlt; cli" ::: "memory");
+            next = pick_next();
+        } while (!next);
+    }
     if (next) {
         if (have_fxsave && next != current_task) {
             if (current_task) __asm__ volatile("fxsave %0" : "=m"(current_task->fp_state));

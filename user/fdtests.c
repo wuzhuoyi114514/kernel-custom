@@ -1,4 +1,5 @@
 #include "forktest_lib.h"
+#include <fcntl.h>
 
 static int strcmp(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
@@ -158,15 +159,15 @@ static int test_pipe(void) {
 
 static int test_file_write(void) {
     putstr(1, "TEST: write to ext2 file... ");
-    /* Open /hello.elf with O_WRONLY|O_TRUNC (1|0x400) — will just overwrite beginning */
-    int fd = sys_open("/hello.elf", 1);
+    const char *path = "/tmp/fdtests-write";
+    int fd = sys_open(path, O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) { putstr(1, "FAIL (open)\n"); return 1; }
     const char *data = "OVERWRITTEN";
     if (write(fd, data, 11) != 11) { putstr(1, "FAIL (write)\n"); return 1; }
     sys_close(fd);
 
     /* Read it back to verify */
-    fd = sys_open("/hello.elf", 0);
+    fd = sys_open(path, O_RDONLY);
     if (fd < 0) { putstr(1, "FAIL (re-open)\n"); return 1; }
     char buf[32];
     int n = sys_read(fd, buf, sizeof(buf));

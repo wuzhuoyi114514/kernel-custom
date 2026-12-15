@@ -15,7 +15,7 @@ static int run_line(const char *line);
 static char environment[MAX_ENV][ENV_SIZE];
 static unsigned char exported[MAX_ENV];
 static const char *const builtins[] = {
-    "exit", "help", "cd", "pwd", "ls", "cat", "echo", "clear", "mkdir", "touch",
+    "exit", "help", "cd", "pwd", "ls", "cat", "echo", "clear", "mkdir", "sync",
     "shutdown", "poweroff", "reboot",
     "history", "export", "unset", "env", "jobs", "wait", "true", "false", ":",
     "test", "[", "printf", "read", "set", "shift", "type", "which", "break", "continue", "return", NULL
@@ -109,34 +109,9 @@ static void update_pwd(void) {
     if (getcwd(assignment + 4, sizeof(assignment) - 4)) set_variable(assignment, EXPORT);
 }
 
-static const char *next_directory(const char *path, char *dir, int size) {
-    const char *end = strchr(path, ':');
-    int length = end ? end - path : strlen(path);
-    if (!length) strcpy(dir, ".");
-    else if (length >= size) dir[0] = '\0';
-    else { memcpy(dir, path, length); dir[length] = '\0'; }
-    return end ? end + 1 : NULL;
-}
-
+#include "sh_path.h"
+#include <initctl.h>
 #include "sh_edit.h"
-
-static const char *search_path(const char *name) {
-    static char full[LINE_BUF];
-    if (!*name) return NULL;
-    if (strchr(name, '/')) return access(name, 0) == 0 ? name : NULL;
-    const char *path = variable("PATH");
-    while (path) {
-        path = next_directory(path, full, sizeof(full));
-        int length = strlen(full);
-        if (!length || length + strlen(name) + 6 > LINE_BUF) continue;
-        if (full[length - 1] != '/') full[length++] = '/';
-        strcpy(full + length, name);
-        if (access(full, 0) == 0) return full;
-        strcpy(full + strlen(full), ".elf");
-        if (access(full, 0) == 0) return full;
-    }
-    return NULL;
-}
 
 struct job {
     int count, status, last_pid, number, pid[MAX_CMDS];
@@ -284,7 +259,7 @@ static int builtin(struct command *cmd) {
             if (find_function(arg)) printf("%s is a shell function\n", arg);
             else if (is_builtin(arg)) printf("%s is a shell builtin\n", arg);
             else {
-                const char *path = search_path(arg);
+                const char *path = search_path(arg, variable("PATH"));
                 if (!path) status = error(arg, "not found");
                 else puts(path);
             }
@@ -292,8 +267,11 @@ static int builtin(struct command *cmd) {
         return status;
     }
     if (!strcmp(name, "help")) {
-        puts("Built-ins: cd pwd ls cat echo printf read mkdir touch clear history help exit");
-        puts("Power: shutdown (poweroff), reboot from the initial shell");
+        puts("Built-ins: cd pwd ls cat echo printf read mkdir sync clear history help exit");
+        puts("Files: cp [-r] SRC DEST, mv SRC DEST, rm [-rdf] FILE, touch [-c] FILE");
+        puts("Search: grep [-Finvcq] STRING [FILE], find [PATH] [-name GLOB] [-type f|d]");
+        puts("Editor: edit FILE    Ctrl+O save, Ctrl+X exit");
+        puts("Power: shutdown (poweroff), reboot through init");
         puts("Variables: NAME=value export env unset set -- shift $NAME $? $$ $! $# $@ $1");
         puts("Expansion: $(command) $((expression)) ~ * ? [abc]   Lookup: type which");
         puts("Commands: | ; && || ! & jobs wait [PID|%job]     Files: < > >> 2> 2>> 2>&1 1>&2");
@@ -345,10 +323,17 @@ static int builtin(struct command *cmd) {
         }
         return first == 1 && putchar('\n') == EOF;
     }
+    if (!strcmp(name, "sync")) return sys_sync() < 0 ? error(name, "disk flush failed") : 0;
     if (!strcmp(name, "clear")) return sys_clear() < 0;
     if (!strcmp(name, "shutdown") || !strcmp(name, "poweroff") || !strcmp(name, "reboot")) {
         if (cmd->argc != 1) return error(name, "takes no arguments");
-        int result = sys_power(!strcmp(name, "reboot") ? POWER_REBOOT : POWER_OFF);
+        struct init_request request = {0};
+        request.action = !strcmp(name, "reboot") ? INIT_REBOOT : INIT_POWEROFF;
+        int result = sys_initctl(INIT_POST, &request, 0);
+        if (!result) return 0;
+        if (result == -EACCES) return error(name, "root privileges required");
+        if (result == -ENODEV)
+            result = sys_power(!strcmp(name, "reboot") ? POWER_REBOOT : POWER_OFF);
         if (result == -EACCES) return error(name, "run from the initial shell");
         if (result == -ENODEV) return error(name, "power operation unavailable");
         return error(name, "power operation failed");
@@ -379,10 +364,6 @@ static int builtin(struct command *cmd) {
         else if (!strcmp(name, "ls")) failed |= list_directory(arg);
         else if (!strcmp(name, "mkdir")) {
             if (sys_mkdir(arg) < 0) failed = error(arg, "cannot create directory");
-        } else if (!strcmp(name, "touch")) {
-            int fd = open(arg, O_WRONLY | O_CREAT);
-            if (fd < 0) failed = error(arg, "cannot create file");
-            else close(fd);
         } else failed |= set_variable(arg, !strcmp(name, "unset") ? UNSET : EXPORT);
     }
     return failed;
@@ -455,7 +436,7 @@ static int child_command(struct command *cmd, int input, int output[2], int back
     }
     if (apply_redirects(cmd) || prepare_command(cmd)) return 1;
     if (!cmd->argc || is_builtin(cmd->argv[0]) || find_function(cmd->argv[0])) return builtin(cmd);
-    const char *path = search_path(cmd->argv[0]);
+    const char *path = search_path(cmd->argv[0], variable("PATH"));
     if (!path) { error(cmd->argv[0], "not found"); return 127; }
     char *envp[MAX_ENV + 1];
     int count = 0;
@@ -547,8 +528,10 @@ static int substitution(const char *source, int length, char *dest, int capacity
 
 int main(int argc, char **argv, char **envp) {
     static char line[LINE_BUF];
-    set_variable("PATH=/:/dev:.", EXPORT);
-    set_variable("HOME=/", EXPORT);
+    set_variable("PATH=" DEFAULT_PATH, EXPORT);
+    set_variable("HOME=/root", EXPORT);
+    set_variable("USER=root", EXPORT);
+    set_variable("SHELL=/bin/sh", EXPORT);
     for (int index = 0; envp[index]; index++) set_variable(envp[index], EXPORT);
     update_pwd();
     foreground = sys_isatty(0);
@@ -569,6 +552,16 @@ int main(int argc, char **argv, char **envp) {
         close(fd);
         return last_status;
     }
+    int profile = open("/etc/profile", O_RDONLY);
+    if (profile >= 0) {
+        interactive = 0;
+        script_name = "/etc/profile";
+        run_stream(profile, line);
+        close(profile);
+        script_name = "sh";
+        interactive = 1;
+    }
+    if (!exiting && !access("/etc/motd", 0)) copy_file("/etc/motd");
     run_stream(0, line);
     puts("Goodbye!");
     return last_status;

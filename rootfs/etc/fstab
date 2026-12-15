@@ -1,0 +1,5 @@
+# Reference only. Boot selects the root and mounts virtual filesystems.
+# See /proc/mounts for the live devices and options.
+LABEL=AKAOS /     ext2   rw        0 1
+none              /dev  devfs  rw        0 0
+none              /proc procfs ro,noexec 0 0

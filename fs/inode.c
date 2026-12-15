@@ -18,7 +18,8 @@ void read_inode(uint32_t inode_num,
     }
 
     // 1. inode index（从 0 开始）
-    uint32_t local_inode_idx = inode_num - 1;
+    uint32_t group = (inode_num - 1) / sb->s_inodes_per_group;
+    uint32_t local_inode_idx = (inode_num - 1) % sb->s_inodes_per_group;
 
     // 2. 使用 superblock inode size（关键修复点）
     uint32_t inode_size = g_inode_size;
@@ -31,7 +32,7 @@ void read_inode(uint32_t inode_num,
     }
 
     // 3. 直接使用 struct（修复 GDT 手动解析 bug）
-    uint32_t inode_table_block = gdt->bg_inode_table;
+    uint32_t inode_table_block = gdt[group].bg_inode_table;
 
     // 4. inode 所在 block
     uint32_t block_num =
@@ -48,7 +49,7 @@ void read_inode(uint32_t inode_num,
     uint8_t *src = safe_inode_buf + offset;
     uint8_t *dst = (uint8_t *)out_inode;
 
-    for (uint32_t i = 0; i < inode_size; i++) {
+    for (uint32_t i = 0; i < sizeof(*out_inode); i++) {
         dst[i] = src[i];
     }
 

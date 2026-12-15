@@ -10,7 +10,7 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="antigravity-acpi-aml-") as directory:
+    with tempfile.TemporaryDirectory(prefix="akaos-acpi-aml-") as directory:
         temporary = Path(directory)
         executable = temporary / "test-acpi-aml"
         command = ["cc", "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",

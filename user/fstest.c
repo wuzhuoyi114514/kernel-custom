@@ -38,9 +38,9 @@ void _start(void) {
     int fd = open("/testdir/a.txt", O_CREAT | O_WRONLY);
     report("open create a.txt", fd >= 0);
     if (fd >= 0) {
-        const char *data = "Hello Antigravity!\n";
-        int n = sys_write(fd, data, 20);
-        report("write a.txt", n == 20);
+        const char *data = "Hello AkaOS!\n";
+        int n = sys_write(fd, data, sizeof("Hello AkaOS!\n") - 1);
+        report("write a.txt", n == sizeof("Hello AkaOS!\n") - 1);
         sys_close(fd);
     }
 
@@ -48,7 +48,7 @@ void _start(void) {
     fd = open("/testdir/a.txt", O_RDONLY);
     report("open a.txt rdonly", fd >= 0);
     if (fd >= 0) {
-        report("readback a.txt", fread_verify(fd, "Hello Antigravity!\n", 20));
+        report("readback a.txt", fread_verify(fd, "Hello AkaOS!\n", sizeof("Hello AkaOS!\n") - 1));
         sys_close(fd);
     }
 

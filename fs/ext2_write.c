@@ -1,476 +1,425 @@
-#include <stdint.h>
-#include <stdbool.h>
-#include "../include/ext2.h"
-#include "../include/debug.h"
-#include "../include/fs_runtime.h"
-#include "../include/string.h"
-#include "../include/memory.h"
+/* Callers serialize mutations (syscall gate on i386, kernel lock on x86-64).
+ * Scratch blocks stay outside the 4 KiB task stack. The mount check requires
+ * 1 KiB blocks, 128 byte inodes and a single block of group descriptors. */
+#include "ext2.h"
+#include "fs_runtime.h"
+#include "rtc.h"
+#include "string.h"
+#include "errno.h"
 
-/*
- * Ext2 write support for the current driver API.
- *
- * The existing read-only driver keeps the primary superblock (g_sb) and the
- * primary group-descriptor table (fs_gdt, group 0) in memory. To stay
- * consistent we:
- *   - allocate inodes and data blocks from block group 0 exclusively,
- *   - update only the primary superblock and primary GDT (backup copies are
- *     left untouched; e2fsck can reconcile them),
- *   - route every block read/write through the buffer cache (fs/buffer.c).
- */
+#define BLOCK 1024u
+#define PTRS (BLOCK / sizeof(uint32_t))
+#define MAX_BLOCKS (12 + PTRS + PTRS * PTRS)
+#define KIND(i) ((i).i_mode & EXT2_S_IFMT)
 
-extern uint32_t ext2_lookup(uint32_t dir_inode_num, const char *name);
+typedef struct ext2_inode inode_t;
+typedef struct ext2_dir_entry_2 entry_t;
 
-/* ---- inode read-back-and-write helper (mirrors inode.c layout math) ---- */
-static void write_inode(uint32_t inode_num, const struct ext2_inode *in) {
-    if (inode_num == 0 || inode_num > g_sb->s_inodes_count) return;
-
-    __attribute__((aligned(8))) static uint8_t inode_blk[4096];
-
-    uint32_t idx = inode_num - 1;
-    uint32_t inodes_per_block = g_block_size / g_inode_size;
-    uint32_t block_num = fs_gdt[0].bg_inode_table + idx / inodes_per_block;
-    uint32_t offset = (idx % inodes_per_block) * g_inode_size;
-
-    read_fs_block(block_num, inode_blk);
-    memcpy(inode_blk + offset, in, sizeof(struct ext2_inode));
-    write_fs_block(block_num, inode_blk);
+static void put_inode(uint32_t ino, const inode_t *inode) {
+    static uint8_t block[BLOCK];
+    uint32_t group = (ino - 1) / g_sb->s_inodes_per_group;
+    uint32_t index = (ino - 1) % g_sb->s_inodes_per_group;
+    uint32_t table = fs_gdt[group].bg_inode_table + index / g_inodes_per_block;
+    read_fs_block(table, block);
+    memcpy(block + (index % g_inodes_per_block) * g_inode_size, inode, sizeof(*inode));
+    write_fs_block(table, block);
 }
 
-/* Persist the in-memory primary superblock and GDT back to disk. */
-static void write_superblock(void) {
-    /* For 1 KiB blocks the superblock lives in block s_first_data_block. */
-    write_fs_block(g_sb->s_first_data_block, (const uint8_t *)g_sb);
+static void put_counts(void) {
+    write_fs_block(2, (const uint8_t *)fs_gdt);
+    write_fs_block(1, (const uint8_t *)g_sb);
 }
 
-static void write_gdt(void) {
-    write_fs_block(g_sb->s_first_data_block + 1, (const uint8_t *)fs_gdt);
-}
-
-/* ---- bitmap allocation (group 0) ---- */
-static int bitmap_find_free(const uint8_t *bm, uint32_t count) {
-    for (uint32_t i = 0; i < count; i++) {
-        if (!(bm[i >> 3] & (1u << (i & 7))))
-            return (int)i;
-    }
-    return -1;
-}
-
-static void bitmap_set(uint8_t *bm, uint32_t bit) {
-    bm[bit >> 3] |= (1u << (bit & 7));
-}
-
-/* Allocate a free inode in group 0. Returns inode number or 0. */
-static uint32_t alloc_inode(void) {
-    __attribute__((aligned(8))) static uint8_t bm[4096];
-    read_fs_block(fs_gdt[0].bg_inode_bitmap, bm);
-
-    uint32_t limit = g_sb->s_inodes_per_group;
-    int bit = bitmap_find_free(bm, limit);
-    if (bit < 0) return 0;
-
-    bitmap_set(bm, (uint32_t)bit);
-    write_fs_block(fs_gdt[0].bg_inode_bitmap, bm);
-
-    return (uint32_t)bit + 1; /* group 0: inode number = bit + 1 */
-}
-
-/* Allocate a free data block in group 0. Returns block number or 0. */
-static uint32_t alloc_block(void) {
-    __attribute__((aligned(8))) static uint8_t bm[4096];
-    read_fs_block(fs_gdt[0].bg_block_bitmap, bm);
-
-    uint32_t limit = g_sb->s_blocks_per_group;
-    int bit = bitmap_find_free(bm, limit);
-    if (bit < 0) return 0;
-
-    bitmap_set(bm, (uint32_t)bit);
-    write_fs_block(fs_gdt[0].bg_block_bitmap, bm);
-
-    /* group 0: block number = first_data_block + bit */
-    return g_sb->s_first_data_block + (uint32_t)bit;
-}
-
-static uint32_t dirent_size(uint32_t name_len) {
-    return 8 + ((name_len + 3) & ~3u);
-}
-
-/*
- * Insert a directory entry (name -> child_ino) into the directory `dir`.
- * Splits slack in an existing entry, reuses a deleted slot, or appends a
- * fresh block if needed. Returns true on success.
- */
-static bool dir_insert(struct ext2_inode *dir, const char *name,
-                       uint32_t child_ino, uint8_t file_type) {
-    __attribute__((aligned(8))) static uint8_t blk[4096];
-
-    uint32_t name_len = (uint32_t)strlen(name);
-    uint32_t needed = dirent_size(name_len);
-
-    for (uint32_t bi = 0; bi < 12; bi++) {
-        uint32_t block_id = dir->i_block[bi];
-
-        if (block_id == 0) {
-            /* No more allocated blocks: append a new one holding this entry. */
-            uint32_t nb = alloc_block();
-            if (nb == 0) return false;
-
-            memset(blk, 0, g_block_size);
-            struct ext2_dir_entry_2 *e = (struct ext2_dir_entry_2 *)blk;
-            e->inode = child_ino;
-            e->rec_len = (uint16_t)g_block_size;
-            e->name_len = (uint8_t)name_len;
-            e->file_type = file_type;
-            memcpy(e->name, name, name_len);
-            write_fs_block(nb, blk);
-
-            dir->i_block[bi] = nb;
-            dir->i_size += g_block_size;
-            dir->i_blocks += g_block_size / 512;
-            /* account the freshly allocated block */
-            fs_gdt[0].bg_free_blocks_count--;
-            g_sb->s_free_blocks_count--;
-            return true;
-        }
-
-        read_fs_block(block_id, blk);
-
-        uint32_t off = 0;
-        while (off < g_block_size) {
-            struct ext2_dir_entry_2 *e = (struct ext2_dir_entry_2 *)(blk + off);
-            if (e->rec_len == 0 || e->rec_len > g_block_size) break;
-
-            if (e->inode == 0) {
-                /* Deleted slot: reuse if it is large enough. */
-                if (e->rec_len >= needed) {
-                    e->inode = child_ino;
-                    e->name_len = (uint8_t)name_len;
-                    e->file_type = file_type;
-                    memcpy(e->name, name, name_len);
-                    write_fs_block(block_id, blk);
-                    return true;
-                }
+/* Keep the bitmap, group and global counts together, including rollback. */
+static uint32_t allocate(bool inode) {
+    static uint8_t map[BLOCK];
+    static const uint8_t zero[BLOCK];
+    uint32_t per = inode ? g_sb->s_inodes_per_group : g_sb->s_blocks_per_group;
+    uint32_t count = inode ? g_sb->s_inodes_count : g_sb->s_blocks_count - 1;
+    for (uint32_t base = 0; base < count; base += per) {
+        struct ext2_group_desc *g = &fs_gdt[base / per];
+        if (!(inode ? g->bg_free_inodes_count : g->bg_free_blocks_count)) continue;
+        uint32_t bitmap = inode ? g->bg_inode_bitmap : g->bg_block_bitmap;
+        read_fs_block(bitmap, map);
+        for (uint32_t bit = 0; bit < per && base + bit < count; bit++) {
+            if (map[bit / 8] & (1u << (bit % 8))) continue;
+            map[bit / 8] |= 1u << (bit % 8);
+            write_fs_block(bitmap, map);
+            if (inode) {
+                g->bg_free_inodes_count--;
+                g_sb->s_free_inodes_count--;
             } else {
-                uint32_t used = dirent_size(e->name_len);
-                if (e->rec_len >= used + needed) {
-                    uint32_t remain = e->rec_len - used;
-                    e->rec_len = (uint16_t)used;
-
-                    struct ext2_dir_entry_2 *ne =
-                        (struct ext2_dir_entry_2 *)(blk + off + used);
-                    ne->inode = child_ino;
-                    ne->rec_len = (uint16_t)remain;
-                    ne->name_len = (uint8_t)name_len;
-                    ne->file_type = file_type;
-                    memcpy(ne->name, name, name_len);
-                    write_fs_block(block_id, blk);
-                    return true;
-                }
+                g->bg_free_blocks_count--;
+                g_sb->s_free_blocks_count--;
+                write_fs_block(base + bit + 1, zero);
             }
-            off += e->rec_len;
+            return base + bit + 1;
         }
     }
-
-    return false; /* directory full (indirect blocks unsupported) */
-}
-
-/*
- * Create a regular file `name` inside the directory `parent_inode_num`.
- * Returns the new inode number, or 0 on failure.
- */
-uint32_t ext2_create(uint32_t parent_inode_num, const char *name) {
-    if (!name || name[0] == '\0' || !g_sb || !fs_gdt) return 0;
-
-    uint32_t name_len = (uint32_t)strlen(name);
-    if (name_len > 255) return 0;
-
-    if (ext2_lookup(parent_inode_num, name) != 0) {
-        dbg_msg("ext2", "create: name already exists");
-        return 0;
-    }
-
-    struct ext2_inode parent;
-    read_inode(parent_inode_num, g_sb, fs_gdt, &parent);
-    if ((parent.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) {
-        dbg_msg("ext2", "create: parent not a directory");
-        return 0;
-    }
-
-    uint32_t new_ino = alloc_inode();
-    if (new_ino == 0) { dbg_msg("ext2", "create: no free inode"); return 0; }
-
-    struct ext2_inode ni;
-    memset(&ni, 0, sizeof(ni));
-    ni.i_mode = (uint16_t)(EXT2_S_IFREG | 0x1A4); /* regular, rw-r--r-- */
-    ni.i_size = 0;
-    ni.i_links_count = 1;
-    ni.i_blocks = 0;
-    write_inode(new_ino, &ni);
-
-    if (!dir_insert(&parent, name, new_ino, EXT2_FT_REG_FILE)) {
-        dbg_msg("ext2", "create: parent directory full");
-        return 0;
-    }
-    write_inode(parent_inode_num, &parent);
-
-    fs_gdt[0].bg_free_inodes_count--;
-    g_sb->s_free_inodes_count--;
-    write_gdt();
-    write_superblock();
-
-    return new_ino;
-}
-
-uint32_t ext2_mkdir(uint32_t parent_inode_num, const char *name) {
-    if (!name || name[0] == '\0' || !g_sb || !fs_gdt) return 0;
-
-    uint32_t name_len = (uint32_t)strlen(name);
-    if (name_len > 255) return 0;
-
-    /* Refuse if an entry with this name already exists. */
-    if (ext2_lookup(parent_inode_num, name) != 0) {
-        dbg_msg("ext2", "mkdir: name already exists");
-        return 0;
-    }
-
-    struct ext2_inode parent;
-    read_inode(parent_inode_num, g_sb, fs_gdt, &parent);
-    if ((parent.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) {
-        dbg_msg("ext2", "mkdir: parent not a directory");
-        return 0;
-    }
-
-    /* 1. Allocate inode + data block for the new directory. */
-    uint32_t new_ino = alloc_inode();
-    if (new_ino == 0) { dbg_msg("ext2", "mkdir: no free inode"); return 0; }
-
-    uint32_t new_block = alloc_block();
-    if (new_block == 0) { dbg_msg("ext2", "mkdir: no free block"); return 0; }
-
-    /* 2. Build the "." and ".." entries in the new directory block. */
-    __attribute__((aligned(8))) static uint8_t dblk[4096];
-    memset(dblk, 0, g_block_size);
-
-    struct ext2_dir_entry_2 *dot = (struct ext2_dir_entry_2 *)dblk;
-    dot->inode = new_ino;
-    dot->rec_len = 12;
-    dot->name_len = 1;
-    dot->file_type = EXT2_FT_DIR;
-    dot->name[0] = '.';
-
-    struct ext2_dir_entry_2 *dotdot = (struct ext2_dir_entry_2 *)(dblk + 12);
-    dotdot->inode = parent_inode_num;
-    dotdot->rec_len = (uint16_t)(g_block_size - 12);
-    dotdot->name_len = 2;
-    dotdot->file_type = EXT2_FT_DIR;
-    dotdot->name[0] = '.';
-    dotdot->name[1] = '.';
-
-    write_fs_block(new_block, dblk);
-
-    /* 3. Initialize and write the new directory inode. */
-    struct ext2_inode ni;
-    memset(&ni, 0, sizeof(ni));
-    ni.i_mode = (uint16_t)(EXT2_S_IFDIR | 0x1ED); /* dir, rwxr-xr-x */
-    ni.i_size = g_block_size;
-    ni.i_links_count = 2;               /* "." + entry in parent */
-    ni.i_blocks = g_block_size / 512;
-    ni.i_block[0] = new_block;
-    write_inode(new_ino, &ni);
-
-    /* 4. Add the entry into the parent directory. */
-    if (!dir_insert(&parent, name, new_ino, EXT2_FT_DIR)) {
-        dbg_msg("ext2", "mkdir: parent directory full");
-        return 0;
-    }
-
-    /* 5. Parent gains a link via the child's ".." entry. */
-    parent.i_links_count++;
-    write_inode(parent_inode_num, &parent);
-
-    /* 6. Update group descriptor + superblock accounting. */
-    fs_gdt[0].bg_free_inodes_count--;
-    fs_gdt[0].bg_free_blocks_count--;   /* the new_block */
-    fs_gdt[0].bg_used_dirs_count++;
-    g_sb->s_free_inodes_count--;
-    g_sb->s_free_blocks_count--;
-
-    write_gdt();
-    write_superblock();
-
-    dbg_kv("ext2", "mkdir new inode", new_ino);
-    return new_ino;
-}
-
-/*
- * Truncate the file to zero length, freeing all data blocks (direct and
- * single indirect) back to the group-0 block bitmap.
- */
-bool ext2_truncate(uint32_t inode_num) {
-    if (!g_sb || !fs_gdt || inode_num == 0) return false;
-
-    struct ext2_inode inode;
-    read_inode(inode_num, g_sb, fs_gdt, &inode);
-    if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG) return false;
-
-    uint32_t ptrs_per_block = g_block_size / 4;
-
-    /* Free direct data blocks. */
-    for (uint32_t i = 0; i < 12; i++) {
-        if (inode.i_block[i] == 0) continue;
-
-        __attribute__((aligned(8))) static uint8_t bm[4096];
-        uint32_t blk = inode.i_block[i];
-        if (blk >= g_sb->s_first_data_block &&
-            blk < g_sb->s_first_data_block + g_sb->s_blocks_per_group) {
-            uint32_t bit = blk - g_sb->s_first_data_block;
-            read_fs_block(fs_gdt[0].bg_block_bitmap, bm);
-            bm[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
-            write_fs_block(fs_gdt[0].bg_block_bitmap, bm);
-            fs_gdt[0].bg_free_blocks_count++;
-            g_sb->s_free_blocks_count++;
-        }
-        inode.i_block[i] = 0;
-    }
-
-    /* Free single-indirect table and its data blocks. */
-    if (inode.i_block[12] != 0) {
-        __attribute__((aligned(8))) static uint8_t ibuf[4096];
-        read_fs_block(inode.i_block[12], ibuf);
-        uint32_t *entries = (uint32_t *)ibuf;
-
-        __attribute__((aligned(8))) static uint8_t bm[4096];
-        for (uint32_t i = 0; i < ptrs_per_block; i++) {
-            uint32_t blk = entries[i];
-            if (blk == 0) continue;
-            if (blk >= g_sb->s_first_data_block &&
-                blk < g_sb->s_first_data_block + g_sb->s_blocks_per_group) {
-                uint32_t bit = blk - g_sb->s_first_data_block;
-                read_fs_block(fs_gdt[0].bg_block_bitmap, bm);
-                bm[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
-                write_fs_block(fs_gdt[0].bg_block_bitmap, bm);
-                fs_gdt[0].bg_free_blocks_count++;
-                g_sb->s_free_blocks_count++;
-            }
-        }
-
-        uint32_t ib = inode.i_block[12];
-        if (ib >= g_sb->s_first_data_block &&
-            ib < g_sb->s_first_data_block + g_sb->s_blocks_per_group) {
-            uint32_t bit = ib - g_sb->s_first_data_block;
-            read_fs_block(fs_gdt[0].bg_block_bitmap, bm);
-            bm[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
-            write_fs_block(fs_gdt[0].bg_block_bitmap, bm);
-            fs_gdt[0].bg_free_blocks_count++;
-            g_sb->s_free_blocks_count++;
-        }
-        inode.i_block[12] = 0;
-    }
-
-    inode.i_size = 0;
-    inode.i_blocks = 0;
-    write_inode(inode_num, &inode);
-
-    write_gdt();
-    write_superblock();
-    return true;
-}
-
-/* ---- block resolution helper for write ---- */
-
-/*
- * Resolve block_index for writing. If the block doesn't exist yet,
- * allocate it. Handles direct (0-11) and single indirect blocks.
- * Returns the physical block number, or 0 on failure.
- */
-static uint32_t write_get_block(struct ext2_inode *inode, uint32_t block_index) {
-    uint32_t block_size = g_block_size;
-    uint32_t ptrs_per_block = block_size / 4;  /* 256 for 1 KiB blocks */
-
-    if (block_index < 12) {
-        if (inode->i_block[block_index] == 0) {
-            uint32_t nb = alloc_block();
-            if (nb == 0) return 0;
-            inode->i_block[block_index] = nb;
-        }
-        return inode->i_block[block_index];
-    }
-
-    /* Single indirect block */
-    if (block_index < 12 + ptrs_per_block) {
-        if (inode->i_block[12] == 0) {
-            uint32_t ib = alloc_block();
-            if (ib == 0) return 0;
-            inode->i_block[12] = ib;
-            /* Zero the fresh indirect block */
-            __attribute__((aligned(8))) static uint8_t zblk[4096];
-            memset(zblk, 0, block_size);
-            write_fs_block(ib, zblk);
-        }
-        /* Read/allocate the target data block via the indirect table */
-        __attribute__((aligned(8))) static uint8_t ibuf[4096];
-        read_fs_block(inode->i_block[12], ibuf);
-        uint32_t *entries = (uint32_t *)ibuf;
-        uint32_t entry_index = block_index - 12;
-        if (entries[entry_index] == 0) {
-            uint32_t nb = alloc_block();
-            if (nb == 0) return 0;
-            entries[entry_index] = nb;
-            write_fs_block(inode->i_block[12], ibuf);
-        }
-        return entries[entry_index];
-    }
-
-    /* Double/triple indirect not yet supported */
     return 0;
 }
 
-/*
- * Write `size` bytes from `buffer` into the file at `offset`.
- * Allocates data blocks as needed and updates i_size/i_blocks.
- * Returns true on success.
- */
-bool ext2_write_file(uint32_t inode_num, uint32_t offset, uint32_t size,
-                     const uint8_t *buffer) {
-    if (!buffer || size == 0) return true;
-    if (!g_sb || !fs_gdt || inode_num == 0) return false;
-
-    struct ext2_inode inode;
-    read_inode(inode_num, g_sb, fs_gdt, &inode);
-    if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG) return false;
-
-    uint32_t block_size = g_block_size;
-    uint32_t bytes_written = 0;
-    bool modified = false;
-
-    while (bytes_written < size) {
-        uint32_t file_pos = offset + bytes_written;
-        uint32_t block_index = file_pos / block_size;
-        uint32_t block_offset = file_pos % block_size;
-        uint32_t to_copy = block_size - block_offset;
-        if (to_copy > (size - bytes_written))
-            to_copy = size - bytes_written;
-
-        uint32_t block_id = write_get_block(&inode, block_index);
-        if (block_id == 0) return false;
-
-        /* Read-modify-write: the block may contain old data. */
-        __attribute__((aligned(8))) static uint8_t wblk[4096];
-        read_fs_block(block_id, wblk);
-        memcpy(wblk + block_offset, buffer + bytes_written, to_copy);
-        write_fs_block(block_id, wblk);
-
-        bytes_written += to_copy;
-        modified = true;
+static void release(uint32_t id, bool inode) {
+    static uint8_t map[BLOCK];
+    if (!id || id > (inode ? g_sb->s_inodes_count : g_sb->s_blocks_count - 1)) return;
+    uint32_t per = inode ? g_sb->s_inodes_per_group : g_sb->s_blocks_per_group;
+    struct ext2_group_desc *g = &fs_gdt[(id - 1) / per];
+    uint32_t bit = (id - 1) % per;
+    uint32_t bitmap = inode ? g->bg_inode_bitmap : g->bg_block_bitmap;
+    read_fs_block(bitmap, map);
+    if (!(map[bit / 8] & (1u << (bit % 8)))) return;
+    map[bit / 8] &= ~(1u << (bit % 8));
+    write_fs_block(bitmap, map);
+    if (inode) {
+        g->bg_free_inodes_count++;
+        g_sb->s_free_inodes_count++;
+    } else {
+        g->bg_free_blocks_count++;
+        g_sb->s_free_blocks_count++;
     }
+}
 
-    if (modified) {
-        uint32_t new_size = offset + size;
-        if (new_size > inode.i_size) {
-            inode.i_size = new_size;
-        }
-        inode.i_blocks = (inode.i_size + block_size - 1) / block_size * (block_size / 512);
-        write_inode(inode_num, &inode);
+static void free_data(inode_t *inode) {
+    static uint32_t top[PTRS], leaf[PTRS];
+    for (unsigned i = 0; i < 12; i++) release(inode->i_block[i], false);
+    if (inode->i_block[13]) read_fs_block(inode->i_block[13], (uint8_t *)top);
+    for (int i = -1; i < (inode->i_block[13] ? (int)PTRS : 0); i++) {
+        uint32_t table = i < 0 ? inode->i_block[12] : top[i];
+        if (!table) continue;
+        read_fs_block(table, (uint8_t *)leaf);
+        for (unsigned j = 0; j < PTRS; j++) release(leaf[j], false);
+        release(table, false);
     }
+    release(inode->i_block[13], false);
+    memset(inode->i_block, 0, sizeof(inode->i_block));
+    inode->i_size = inode->i_blocks = 0;
+}
 
+static bool mutable(const inode_t *inode) {
+    return !inode->i_block[14] && !inode->i_file_acl && !(inode->i_flags & 0x1000) &&
+           (KIND(*inode) == EXT2_S_IFREG || KIND(*inode) == EXT2_S_IFDIR);
+}
+
+bool ext2_owner(uint32_t ino, uint16_t uid, uint16_t gid, unsigned mode) {
+    inode_t inode;
+    read_inode(ino, g_sb, fs_gdt, &inode);
+    if (!mutable(&inode)) return false;
+    inode.i_uid = uid;
+    inode.i_gid = gid;
+    inode.i_mode = KIND(inode) | (mode & 0777);
+    put_inode(ino, &inode);
     return true;
+}
+
+bool ext2_chmod(uint32_t ino, unsigned mode) {
+    inode_t inode;
+    read_inode(ino, g_sb, fs_gdt, &inode);
+    if (!mutable(&inode)) return false;
+    inode.i_mode = KIND(inode) | (mode & 0777);
+    inode.i_ctime = rtc_get_epoch();
+    put_inode(ino, &inode);
+    return true;
+}
+
+bool ext2_truncate(uint32_t ino) {
+    inode_t inode;
+    read_inode(ino, g_sb, fs_gdt, &inode);
+    if (KIND(inode) != EXT2_S_IFREG || !mutable(&inode)) return false;
+    free_data(&inode);
+    inode.i_ctime = inode.i_mtime = rtc_get_epoch();
+    put_inode(ino, &inode);
+    put_counts();
+    return true;
+}
+
+bool ext2_touch(uint32_t ino) {
+    inode_t inode;
+    read_inode(ino, g_sb, fs_gdt, &inode);
+    if (!mutable(&inode)) return false;
+    inode.i_ctime = inode.i_mtime = inode.i_atime = rtc_get_epoch();
+    put_inode(ino, &inode);
+    return true;
+}
+
+/* Allocate a complete path through the indirect tables before publishing it.
+ * Each allocated table also occupies two 512-byte sectors in i_blocks. */
+static uint32_t data_block(inode_t *inode, uint32_t index) {
+    static uint32_t top[PTRS], leaf[PTRS];
+    if (index < 12) {
+        if (!inode->i_block[index]) {
+            inode->i_block[index] = allocate(false);
+            if (inode->i_block[index]) inode->i_blocks += 2;
+        }
+        return inode->i_block[index];
+    }
+    index -= 12;
+    bool two = index >= PTRS;
+    if (two) index -= PTRS;
+    uint32_t outer = index / PTRS, inner = index % PTRS;
+    uint32_t root = inode->i_block[13];
+    uint32_t table = inode->i_block[12];
+    if (two) {
+        if (root) read_fs_block(root, (uint8_t *)top);
+        else memset(top, 0, BLOCK);
+        table = top[outer];
+    }
+    if (table) {
+        read_fs_block(table, (uint8_t *)leaf);
+        if (leaf[inner]) return leaf[inner];
+    } else memset(leaf, 0, BLOCK);
+    uint32_t data = allocate(false);
+    if (!data) return 0;
+    if (!table) {
+        table = allocate(false);
+        if (!table) { release(data, false); return 0; }
+        if (two) {
+            if (!root) {
+                root = allocate(false);
+                if (!root) { release(table, false); release(data, false); return 0; }
+                inode->i_block[13] = root;
+                inode->i_blocks += 2;
+            }
+            top[outer] = table;
+            write_fs_block(root, (const uint8_t *)top);
+        } else inode->i_block[12] = table;
+        inode->i_blocks += 2;
+    }
+    leaf[inner] = data;
+    write_fs_block(table, (const uint8_t *)leaf);
+    inode->i_blocks += 2;
+    return data;
+}
+
+int ext2_write_file(uint32_t ino, uint32_t offset, uint32_t size, const uint8_t *buffer) {
+    static uint8_t block[BLOCK];
+    if (!size) return 0;
+    if (!buffer || offset >= MAX_BLOCKS * BLOCK || size > MAX_BLOCKS * BLOCK - offset) return -1;
+    inode_t inode;
+    read_inode(ino, g_sb, fs_gdt, &inode);
+    if (KIND(inode) != EXT2_S_IFREG || !mutable(&inode)) return -1;
+    uint32_t done = 0, old_blocks = inode.i_blocks;
+    while (done < size) {
+        uint32_t pos = offset + done, start = pos % BLOCK, n = BLOCK - start;
+        if (n > size - done) n = size - done;
+        uint32_t id = data_block(&inode, pos / BLOCK);
+        if (!id) break;
+        if (n != BLOCK) read_fs_block(id, block);
+        memcpy(block + start, buffer + done, n);
+        write_fs_block(id, block);
+        done += n;
+    }
+    if (!done) return -1;
+    if (offset + done > inode.i_size) inode.i_size = offset + done;
+    inode.i_mtime = inode.i_ctime = rtc_get_epoch();
+    put_inode(ino, &inode);
+    if (inode.i_blocks != old_blocks) put_counts();
+    return (int)done;
+}
+
+/* Directory edits use stable byte offsets. After an insertion always re-read
+ * the block before erasing the old name, even for two names in one directory. */
+struct slot { uint32_t block, offset; };
+static uint8_t dirbuf[BLOCK];
+
+static unsigned entry_size(unsigned len) { return (8 + len + 3) & ~3u; }
+
+static bool valid_entry(const entry_t *e, unsigned left) {
+    return left >= 8 && e->rec_len <= left && !(e->rec_len & 3) &&
+           e->rec_len >= entry_size(e->name_len);
+}
+
+static bool named(const entry_t *e, const char *name) {
+    return e->name_len == strlen(name) && !strncmp(e->name, name, e->name_len);
+}
+
+/* With no name, look for any live child other than . and .. */
+static int locate(const inode_t *dir, const char *name, struct slot *slot) {
+    if (KIND(*dir) != EXT2_S_IFDIR || !mutable(dir) || dir->i_block[12] || dir->i_block[13])
+        return -ENOTDIR;
+    for (unsigned i = 0; i < 12 && dir->i_block[i]; i++) {
+        read_fs_block(dir->i_block[i], dirbuf);
+        for (unsigned pos = 0; pos < BLOCK; ) {
+            entry_t *e = (entry_t *)(dirbuf + pos);
+            if (!valid_entry(e, BLOCK - pos)) return -EIO;
+            if (e->inode && (name ? named(e, name) : !named(e, ".") && !named(e, ".."))) {
+                if (e->inode > g_sb->s_inodes_count) return -EIO;
+                if (slot) *slot = (struct slot){dir->i_block[i], pos};
+                return e->inode;
+            }
+            pos += e->rec_len;
+        }
+    }
+    return 0;
+}
+
+static void fill(entry_t *e, uint32_t ino, const char *name, bool directory) {
+    e->inode = ino;
+    e->file_type = (g_sb->s_feature_incompat & 2) ? (directory ? EXT2_FT_DIR : EXT2_FT_REG_FILE) : 0;
+    e->name_len = strlen(name);
+    memcpy(e->name, name, e->name_len);
+}
+
+static void replace(struct slot slot, uint32_t ino) {
+    read_fs_block(slot.block, dirbuf);
+    entry_t *e = (entry_t *)(dirbuf + slot.offset);
+    e->inode = ino;
+    if (!ino) e->name_len = e->file_type = 0;
+    write_fs_block(slot.block, dirbuf);
+}
+
+static bool insert(inode_t *dir, uint32_t ino, const char *name, bool directory) {
+    unsigned needed = entry_size(strlen(name));
+    for (unsigned i = 0; i < 12; i++) {
+        uint32_t block = dir->i_block[i];
+        if (!block) {
+            block = allocate(false);
+            if (!block) return false;
+            dir->i_block[i] = block;
+            dir->i_size += BLOCK;
+            dir->i_blocks += 2;
+            memset(dirbuf, 0, BLOCK);
+            ((entry_t *)dirbuf)->rec_len = BLOCK;
+        } else read_fs_block(block, dirbuf);
+        for (unsigned pos = 0; pos < BLOCK; ) {
+            entry_t *e = (entry_t *)(dirbuf + pos);
+            if (!valid_entry(e, BLOCK - pos)) return false;
+            unsigned used = e->inode ? entry_size(e->name_len) : 0;
+            if (e->rec_len >= needed + used) {
+                entry_t *next = (entry_t *)(dirbuf + pos + used);
+                next->rec_len = e->rec_len - used;
+                if (used) e->rec_len = used;
+                fill(next, ino, name, directory);
+                write_fs_block(block, dirbuf);
+                return true;
+            }
+            pos += e->rec_len;
+        }
+    }
+    return false;
+}
+
+static bool valid_name(const char *s) {
+    return s && *s && strlen(s) <= VFS_NAME_MAX && !strchr(s, '/') && strcmp(s, ".") && strcmp(s, "..");
+}
+
+static uint32_t create(uint32_t parent, const char *name, bool directory) {
+    inode_t dir, node = {0};
+    if (!valid_name(name)) return 0;
+    read_inode(parent, g_sb, fs_gdt, &dir);
+    if (locate(&dir, name, NULL) != 0) return 0;
+    uint32_t ino = allocate(true);
+    if (!ino) return 0;
+    node.i_mode = directory ? 0040755 : 0100644;
+    node.i_links_count = directory ? 2 : 1;
+    node.i_atime = node.i_ctime = node.i_mtime = rtc_get_epoch();
+    if ((directory && (!insert(&node, ino, ".", true) || !insert(&node, parent, "..", true))) ||
+        !insert(&dir, ino, name, directory)) {
+        free_data(&node);
+        release(ino, true);
+        return 0;
+    }
+    if (directory) {
+        dir.i_links_count++;
+        fs_gdt[(ino - 1) / g_sb->s_inodes_per_group].bg_used_dirs_count++;
+    }
+    dir.i_ctime = dir.i_mtime = node.i_ctime;
+    put_inode(ino, &node);
+    put_inode(parent, &dir);
+    put_counts();
+    return ino;
+}
+
+uint32_t ext2_create(uint32_t parent, const char *name) { return create(parent, name, false); }
+uint32_t ext2_mkdir(uint32_t parent, const char *name) { return create(parent, name, true); }
+
+static int removable(const inode_t *node, bool directory) {
+    if (!mutable(node) || !node->i_links_count) return -EACCES;
+    if (directory && KIND(*node) != EXT2_S_IFDIR) return -ENOTDIR;
+    if (!directory && KIND(*node) == EXT2_S_IFDIR) return -EISDIR;
+    if (directory && locate(node, NULL, NULL) != 0) return -ENOTEMPTY;
+    return 0;
+}
+
+static void drop_link(uint32_t ino, inode_t *node, uint32_t now) {
+    node->i_ctime = now;
+    if (KIND(*node) == EXT2_S_IFDIR) {
+        node->i_links_count = 0;
+        fs_gdt[(ino - 1) / g_sb->s_inodes_per_group].bg_used_dirs_count--;
+    } else node->i_links_count--;
+    if (!node->i_links_count) {
+        free_data(node);
+        node->i_dtime = now ? now : 1;
+        release(ino, true);
+    }
+    put_inode(ino, node);
+}
+
+int ext2_remove(vfs_node_t *parent, const char *name, bool directory) {
+    if (!valid_name(name)) return -EINVAL;
+    inode_t dir, node;
+    struct slot slot;
+    read_inode(parent->internal_id, g_sb, fs_gdt, &dir);
+    int ino = locate(&dir, name, &slot);
+    if (ino <= 0) return ino ? ino : -ENOENT;
+    read_inode(ino, g_sb, fs_gdt, &node);
+    int result = removable(&node, directory);
+    if (result) return result;
+    replace(slot, 0);
+    if (directory) dir.i_links_count--;
+    dir.i_mtime = dir.i_ctime = rtc_get_epoch();
+    put_inode(parent->internal_id, &dir);
+    drop_link(ino, &node, dir.i_ctime);
+    put_counts();
+    return 0;
+}
+
+int ext2_rename(vfs_node_t *from, const char *old, vfs_node_t *to, const char *name) {
+    if (!valid_name(old) || !valid_name(name)) return -EINVAL;
+    inode_t src, dest, node, victim;
+    struct slot orig, target, dotdot;
+    bool same = from->internal_id == to->internal_id;
+    inode_t *out = same ? &src : &dest;
+    read_inode(from->internal_id, g_sb, fs_gdt, &src);
+    if (!same) read_inode(to->internal_id, g_sb, fs_gdt, out);
+    int ino = locate(&src, old, &orig), other = locate(out, name, &target);
+    if (ino <= 0) return ino ? ino : -ENOENT;
+    if (other < 0 || other == ino) return other < 0 ? other : 0;
+    read_inode(ino, g_sb, fs_gdt, &node);
+    if (!mutable(&node)) return -EACCES;
+    bool directory = KIND(node) == EXT2_S_IFDIR;
+    if (other) {
+        read_inode(other, g_sb, fs_gdt, &victim);
+        int result = removable(&victim, directory);
+        if (result) return result;
+    }
+    if (directory && !same) {
+        if (locate(&node, "..", &dotdot) != (int)from->internal_id) return -EIO;
+        /* Reject cycles using inode identities, including aliases via '..'. */
+        uint32_t parent = to->internal_id;
+        for (unsigned depth = 0; parent != 2; depth++) {
+            if (depth >= 128 || parent == (uint32_t)ino) return -EINVAL;
+            parent = ext2_lookup(parent, "..");
+            if (!parent) return -EIO;
+        }
+    }
+    /* No destructive step until all checks and any allocation have succeeded. */
+    uint32_t now = rtc_get_epoch();
+    if (other) {
+        replace(target, ino);
+        drop_link(other, &victim, now);
+        if (directory) out->i_links_count--;
+    } else if (!insert(out, ino, name, directory)) return -ENOSPC;
+    replace(orig, 0);
+    if (directory && !same) {
+        replace(dotdot, to->internal_id);
+        src.i_links_count--;
+        out->i_links_count++;
+    }
+    node.i_ctime = src.i_ctime = src.i_mtime = now;
+    out->i_ctime = out->i_mtime = now;
+    put_inode(ino, &node);
+    put_inode(from->internal_id, &src);
+    if (!same) put_inode(to->internal_id, out);
+    put_counts();
+    return 0;
 }

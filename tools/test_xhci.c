@@ -9,6 +9,7 @@
 
 #define XHCI_HOST_TEST 1
 #include "../arch/xhci.c"
+#include "../include/usb_root.h"
 
 #define TEST_BASE 0xE0000000u
 #define TEST_OP (TEST_BASE + 0x40u)
@@ -748,7 +749,88 @@ static void test_hid_fallback(bool descriptor_timeout, bool report_stall, bool b
     }
 }
 
+/* The native BOT driver passes the last addressable sector to usb_root_find.
+ * Assert that even rejected layouts never attempt a read past that sector. */
+static uint8_t root_disk[128 * 512];
+static bool root_read(uint32_t lba, void *out, uint32_t count) {
+    assert(lba < 128 && count && count <= 128 - lba);
+    memcpy(out, root_disk + lba * 512, count * 512);
+    return true;
+}
+
+static void root_le32(uint8_t *p, uint32_t value) {
+    for (unsigned i = 0; i < 4; i++) p[i] = value >> (8 * i);
+}
+
+static void root_gpt_checksums(void) {
+    uint8_t *header = root_disk + 512;
+    root_le32(header + 88, ~usb_root_crc(UINT32_MAX, root_disk + 1024, 128 * 128));
+    root_le32(header + 16, 0);
+    root_le32(header + 16, ~usb_root_crc(UINT32_MAX, header, 92));
+}
+
+static void test_usb_root(void) {
+    struct usb_root_range range;
+    uint8_t *mbr = root_disk + 446, *header = root_disk + 512, *sb = root_disk + 1024;
+    root_le32(sb + 4, 16);
+    root_le32(sb + 56, 0x0001ef53);
+    memcpy(sb + 120, "ANTIGRAVITY", 12);
+    assert(usb_root_find(root_read, 127, &range) && !range.first && range.count == 128);
+    assert(!usb_root_find(root_read, UINT32_MAX, &range));
+    memcpy(root_disk + 42 * 512, sb, 512);
+    memset(sb, 0, 512);
+    sb = root_disk + 42 * 512;
+    memcpy(sb + 120, "AKAOS", 6);
+    root_disk[510] = 0x55;
+    root_disk[511] = 0xaa;
+    mbr[4] = 0x83;
+    root_le32(mbr + 8, 40);
+    root_le32(mbr + 12, 32);
+    assert(usb_root_find(root_read, 127, &range) && range.first == 40 && range.count == 32);
+    root_le32(mbr + 12, UINT32_MAX);
+    assert(!usb_root_find(root_read, 127, &range));
+    root_le32(mbr + 12, 32);
+
+    /* A protective entry must take precedence over the valid hybrid MBR. */
+    mbr[16 + 4] = 0xee;
+    assert(!usb_root_find(root_read, 127, &range));
+    memcpy(header, "EFI PART", 8);
+    root_le32(header + 8, 0x10000);
+    header[12] = 92;
+    header[24] = 1;
+    header[32] = 127;
+    header[40] = 34;
+    header[48] = 94;
+    header[72] = 2;
+    header[80] = header[84] = 128;
+    uint8_t *entry = root_disk + 1024 + 127 * 128;
+    memcpy(entry, "\xaf\x3d\xc6\x0f\x83\x84\x72\x47\x8e\x79\x3d\x69\xd8\x47\x7d\xe4", 16);
+    entry[32] = 40;
+    entry[40] = 71;
+    root_gpt_checksums();
+    assert(usb_root_find(root_read, 127, &range) && range.first == 40 && range.count == 32);
+    header[16] ^= 1;
+    assert(!usb_root_find(root_read, 127, &range));
+    header[16] ^= 1;
+    entry[56] ^= 1;
+    assert(!usb_root_find(root_read, 127, &range));
+    entry[56] ^= 1;
+    /* Recompute both CRCs for each structurally invalid partition table. */
+    uint8_t *fields[] = {header + 48, header + 80, header + 84, entry, entry + 40, entry + 44,
+                         sb + 120, sb + 58, sb + 24, sb + 4};
+    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        *fields[i] ^= 1;
+        root_gpt_checksums();
+        assert(!usb_root_find(root_read, 127, &range));
+        *fields[i] ^= 1;
+    }
+    root_gpt_checksums();
+    assert(usb_root_find(root_read, 127, &range));
+    puts("PASS: raw, MBR and GPT USB roots, partition bounds, CRCs, ext2 state and labels");
+}
+
 int main(void) {
+    test_usb_root();
     test_scratchpad_pages(0);
     test_scratchpad_pages(1);
     test_scratchpad_pages(31);

@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--no-sanitize", action="store_true",
                         help="omit address/undefined sanitizers")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="antigravity-xhci-") as directory:
+    with tempfile.TemporaryDirectory(prefix="akaos-xhci-") as directory:
         temporary = Path(directory)
         # Use the system libc headers; the kernel's freestanding stdint.h and
         # string.h must not shadow host/sanitizer declarations.

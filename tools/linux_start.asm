@@ -1,4 +1,4 @@
-; Linux i386 entry point, built without libc or Antigravity's startup code.
+; Linux i386 entry point, built without libc or AkaOS's startup code.
 ; As init, replace this image with the native shell. As a shell command,
 ; exercise raw Linux write and exit numbers and return a nonzero status.
 bits 32
@@ -37,6 +37,6 @@ _start:
 section .rodata
 message: db 'Linux int80 OK', 10
 message_end:
-shell: db '/sh.elf', 0
+shell: db '/bin/sh', 0
 align 4
 args: dd shell, 0

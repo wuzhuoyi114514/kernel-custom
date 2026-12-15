@@ -207,8 +207,9 @@ static int linux_open(int dirfd, const char *path, uint32_t flags) {
         if (node.type != VFS_TYPE_DIR) return -ENOTDIR;
         flags &= ~(LX_DIRECTORY | 0x800u); /* opendir also uses O_NONBLOCK */
     }
-    if ((flags & 3) == 3 || (flags & ~(3u | O_CREAT | O_TRUNC | O_APPEND))) return -EINVAL;
+    if ((flags & 3) == 3 || (flags & ~(3u | O_CREAT | O_EXCL | O_TRUNC | O_APPEND))) return -EINVAL;
     int fd = do_open(path, flags);
+    if (fd == -EEXIST) return fd;
     if (fd >= 0) current_task->close_on_exec[fd] = cloexec;
     return fd >= 0 ? fd : (do_access(path, 0) ? -ENOENT : -EACCES);
 }
@@ -351,6 +352,10 @@ unsigned linux_dispatch(struct syscall_regs *r) {
         else if (b && !user_buffer(b, sizeof(int), true)) ret = -EFAULT;
         else return SYS_WAITPID;
         break;
+    case 10: return SYS_UNLINK;
+    case 36: return SYS_SYNC;
+    case 38: return SYS_RENAME;
+    case 40: return SYS_RMDIR;
     case 11: return SYS_EXECVE;
     case 12: case 33: case 39: /* chdir, access, mkdir */
         ret = user_path((void *)a);
@@ -430,7 +435,7 @@ unsigned linux_dispatch(struct syscall_regs *r) {
         break;
     }
     case 122: { /* uname */
-        static const char name[6][65] = {"Linux", "antigravity", "0.1", "Antigravity OS", "i386", ""};
+        static const char name[6][65] = {"Linux", "akaos", "0.1", "AkaOS", "i386", ""};
         if (!user_buffer(a, sizeof(name), true)) ret = -EFAULT;
         else { memcpy((void *)a, name, sizeof(name)); ret = 0; }
         break;

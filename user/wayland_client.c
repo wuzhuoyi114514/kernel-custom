@@ -4,11 +4,17 @@
 #include "desktop_draw.h"
 
 enum { DISPLAY = 1, REGISTRY, SYNC, COMPOSITOR_ID, SHM_ID, BASE_ID,
+#ifdef __x86_64__
+       SEAT_ID, POINTER_ID, KEYBOARD_ID,
+#endif
        SURFACE, XDG, TOPLEVEL, POOL, BUFFER, FRAME };
 enum { WIDTH = 320, HEIGHT = 200, BYTES = WIDTH * HEIGHT * 4 };
 static struct stream input;
 static bool landscape;
 static uint32_t *mapping;
+#ifdef __x86_64__
+#include "desktop64_apps.h"
+#endif
 
 static bool bind_globals(void) {
     int fd = input.fd;
@@ -48,7 +54,14 @@ static bool bind_globals(void) {
 static bool open_window(void) {
     int fd = input.fd;
     unsigned title[16] = {TOPLEVEL, 2};
-    unsigned n = 2 + put_string(title + 2, landscape ? "Horizon  /  02" : "Spectrum  /  01");
+    const char *name = landscape ? "Horizon  /  02" : "Spectrum  /  01";
+#ifdef __x86_64__
+    if (app) {
+        name = app;
+        if (!SEND(fd, SEAT_ID, 0, POINTER_ID) || !SEND(fd, SEAT_ID, 1, KEYBOARD_ID)) return false;
+    }
+#endif
+    unsigned n = 2 + put_string(title + 2, name);
     return SEND(fd, COMPOSITOR_ID, 0, SURFACE) && SEND(fd, BASE_ID, 2, XDG, SURFACE) &&
            SEND(fd, XDG, 1, TOPLEVEL) && send_words(fd, title, n) && SEND(fd, SURFACE, SURFACE_COMMIT);
 }
@@ -66,6 +79,10 @@ static bool create_pixels(void) {
 
 static bool paint(unsigned tick) {
     int fd = input.fd;
+#ifdef __x86_64__
+    if (app) paint_app();
+    else
+#endif
     if (landscape) {
         wallpaper();
         panel(16, 16, 110, 24, 0x24294e);
@@ -98,8 +115,25 @@ static bool run(void) {
     for (;;) {
         int n = receive(&input);
         if (n < 0 || (!configured && now_ms() - start > 5000)) return false;
-        if (!n) { sys_yield(); continue; }
+        if (!n) {
+#ifdef __x86_64__
+            if (app && needs_frame && released && done && reusable) {
+                released = done = reusable = false;
+                if (!paint(++tick)) return false;
+            } else if (app) nanosleep(&(struct timespec){0,10000000},NULL);
+            else
+#endif
+            sys_yield();
+            continue;
+        }
         unsigned *p = input.data, op = p[1] & 0xffff;
+#ifdef __x86_64__
+        if (p[0] == SEAT_ID && !op && n==3) {
+            if ((p[2]&3)!=3) return false;
+        } else if (p[0] == KEYBOARD_ID || p[0] == POINTER_ID) {
+            if (!app || !input_app(p,op,n)) return false;
+        } else
+#endif
         if (p[0] == SHM_ID && !op && n == 3) {
             if (p[2] == XRGB8888) format = true;
         } else if (p[0] == TOPLEVEL && !op && n == 5 && !p[4]) {
@@ -122,6 +156,9 @@ static bool run(void) {
             return true;
         } else return false;
         consume(&input, n);
+#ifdef __x86_64__
+        if (app && !needs_frame) continue;
+#endif
         if (released && done && reusable) {
             released = done = reusable = false;
             if (!landscape && !paint(++tick)) return false;
@@ -129,7 +166,12 @@ static bool run(void) {
     }
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv, char **envp) {
+#ifdef __x86_64__
+    if (argc > 1) open_app(argv[1],envp);
+#else
+    (void)envp;
+#endif
     landscape = argc > 1 && !strcmp(argv[1], "horizon");
     if (sys_wm_info(&screen)) return 1;
     right = screen.width = WIDTH;

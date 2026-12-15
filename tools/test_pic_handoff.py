@@ -31,7 +31,7 @@ def run_case(args, skip_repair):
     output.mkdir(parents=True, exist_ok=True)
     serial = output / "serial.log"
     serial.write_bytes(b"")
-    with tempfile.TemporaryDirectory(prefix="antigravity-pic-", dir="/tmp") as temporary:
+    with tempfile.TemporaryDirectory(prefix="akaos-pic-", dir="/tmp") as temporary:
         temporary = Path(temporary)
         qmp_path = temporary / "qmp.sock"
         gdb_path = temporary / "gdb.sock"
@@ -128,7 +128,7 @@ def run_case(args, skip_repair):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, default=REPO / "antigravity-efi.img")
+    parser.add_argument("--image", type=Path, default=REPO / "akaos-efi.img")
     parser.add_argument("--kernel", type=Path, default=REPO / "build/my_kernel.bin")
     parser.add_argument("--ovmf-code", type=Path, default=REPO / "ovmf/OVMF_CODE.4m.fd")
     parser.add_argument("--ovmf-vars", type=Path, default=REPO / "ovmf/OVMF_VARS.4m.fd")

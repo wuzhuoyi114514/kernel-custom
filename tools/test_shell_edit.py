@@ -57,7 +57,7 @@ def main():
     return c;
 }
 """ + tty[function_end(tty, wait):]
-    with tempfile.TemporaryDirectory(prefix="antigravity-shell-edit-") as directory:
+    with tempfile.TemporaryDirectory(prefix="akaos-shell-edit-") as directory:
         temporary = Path(directory)
         for header in ("fbcon.h", "fb.h", "vga.h", "tty.h"):
             shutil.copyfile(REPO / "include" / header, temporary / header)

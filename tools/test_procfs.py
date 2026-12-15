@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--no-sanitize", action="store_true",
                         help="omit address/undefined sanitizers")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="antigravity-procfs-") as directory:
+    with tempfile.TemporaryDirectory(prefix="akaos-procfs-") as directory:
         temporary = Path(directory)
         # Leave standard libc headers unshadowed. These are the production
         # interfaces used by procfs and task.h; only their providers are mocked.

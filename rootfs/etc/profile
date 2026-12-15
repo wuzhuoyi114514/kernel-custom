@@ -1,0 +1,4 @@
+# Interactive shell defaults. Change these on the persistent disk as needed.
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin:/usr/local/sbin
+export HOME=/root USER=root SHELL=/bin/sh EDITOR=/usr/bin/edit
+export TMPDIR=/tmp

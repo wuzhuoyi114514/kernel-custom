@@ -14,6 +14,7 @@ typedef enum {
     TASK_RUNNING,          /* currently executing */
     TASK_WAITING,          /* blocked waiting for a child to exit */
     TASK_UNINTERRUPTIBLE,  /* blocked on a resource (pipe), cannot be signalled */
+    TASK_INIT_WAIT,       /* PID 1 timed event wait */
     TASK_ZOMBIE            /* exited, not yet reaped */
 } task_state_t;
 
@@ -30,6 +31,7 @@ struct syscall_regs {
 typedef struct task {
     uint32_t pid;
     uint32_t parent_pid;
+    uint32_t init_owner, init_deadline;
     char name[32];              /* executable basename, inherited across fork */
     task_state_t state;
     uint32_t exit_status;

@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--no-sanitize", action="store_true",
                         help="omit address/undefined sanitizers")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="antigravity-input-") as directory:
+    with tempfile.TemporaryDirectory(prefix="akaos-input-") as directory:
         temporary = Path(directory)
         # Keep freestanding headers from shadowing host libc. Only debug output
         # and hardware I/O are stubbed; compile the actual production decoders.

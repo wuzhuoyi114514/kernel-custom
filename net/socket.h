@@ -1,5 +1,5 @@
-#ifndef ANTIGRAVITY_NET_SOCKET_H
-#define ANTIGRAVITY_NET_SOCKET_H
+#ifndef AKAOS_NET_SOCKET_H
+#define AKAOS_NET_SOCKET_H
 #include "core.h"
 
 #define SOCKETS 16

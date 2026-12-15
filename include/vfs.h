@@ -34,6 +34,9 @@ typedef struct vfs_filesystem_ops {
     bool (*create)(vfs_node_t *parent, const char *name, vfs_node_t *out_node);
     bool (*mkdir)(vfs_node_t *parent, const char *name, vfs_node_t *out_node);
     bool (*truncate)(vfs_node_t *node);
+    bool (*touch)(uint32_t id);
+    int (*remove)(vfs_node_t *parent, const char *name, bool directory);
+    int (*rename)(vfs_node_t *from, const char *old, vfs_node_t *to, const char *name);
     bool (*ls)(vfs_node_t *node);
     bool (*readdir)(vfs_node_t *node, uint32_t *cookie, struct dirent *out);
     /* Optional immutable contents for one open file description. Return 0

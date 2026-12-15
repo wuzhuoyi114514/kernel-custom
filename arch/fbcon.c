@@ -328,6 +328,14 @@ void fbcon_reset_color(void) {
     fbcon_update_cursor();
 }
 
+int fbcon_move_cursor(unsigned col, unsigned row) {
+    if (!g_fb_ready || col >= (unsigned)fbcon_cols() || row >= (unsigned)fbcon_rows()) return -1;
+    g_col = col;
+    g_row = row;
+    fbcon_update_cursor();
+    return 0;
+}
+
 void fbcon_update_cursor(void) {
     fbcon_hide_cursor();
     fbcon_flush();

@@ -33,11 +33,12 @@ class QMP:
                     self.socket.close()
                     raise RuntimeError("QEMU did not open its QMP socket")
                 time.sleep(0.1)
-        self.socket.settimeout(5)
+        self.socket.settimeout(max(5, deadline - time.monotonic()))
         self.stream = self.socket.makefile("rb")
         greeting = json.loads(self.stream.readline())
         if "QMP" not in greeting:
             raise RuntimeError(f"invalid QMP greeting: {greeting}")
+        self.socket.settimeout(5)
         self.sequence = 0
         self.events = []
         self.call("qmp_capabilities")
@@ -89,6 +90,8 @@ class QMP:
 
     def type_command(self, command):
         special = {" ": ["spc"], ".": ["dot"], "-": ["minus"],
+                   "'": ["apostrophe"], '"': ["shift", "apostrophe"],
+                   ":": ["shift", "semicolon"], "_": ["shift", "minus"],
                    "/": ["slash"], ">": ["shift", "dot"], "\n": ["ret"],
                    ";": ["semicolon"], "$": ["shift", "4"], "?": ["shift", "slash"], "\t": ["tab"]}
         for char in command + "\n":
@@ -172,7 +175,29 @@ def test_text_cursor(qmp, process, serial, output, prompt_row=2):
     print("PASS: visible shell caret, movement and pixel restoration")
 
 
-def test_usb_input(qmp, process, serial, timeout, hub_depth=0):
+def check_usb_status(qmp, process, serial, timeout, kind, mice, keyboards=1):
+    start = len(read_serial(serial))
+    qmp.type_command("input")
+    report = wait_for(process, serial, lambda s: task_returned_to_shell(s[start:]),
+                      timeout, "USB input status after enumeration")[start:]
+    hosts = {"uhci": (1, 0, 0, 0), "ohci": (0, 1, 0, 0), "ehci": (0, 0, 1, 0),
+             "companion": (3, 0, 1, 0), "mixed": (1, 0, 0, 1), "xhci": (0, 0, 0, 1)}
+    expected = dict(zip(("UHCI", "OHCI", "EHCI", "xHCI"), hosts[kind]))
+    expected.update(USBKeyboards=keyboards, USBMice=mice, PS2Initialized=0, PS2Scancodes=0)
+    for field, value in expected.items():
+        if f"{field}: {value}" not in report.splitlines():
+            raise RuntimeError(f"unexpected {field}, expected {value}: {report}")
+    if "USBController: running" not in report or "USBError:" in report or not re.search(
+            r"^USBScancodes: [1-9][0-9]*$", report, re.MULTILINE):
+        raise RuntimeError(f"USB input not healthy: {report}")
+    if kind == "companion" and mice:
+        log = read_serial(serial)
+        if not all(marker in log for marker in ("[ehci] routed to companion port=0x00000005",
+                                               "[uhci] keyboard ready", "[ehci] mouse ready")):
+            raise RuntimeError("missing EHCI port 5 handoff or companion HID input")
+
+
+def test_usb_input(qmp, process, serial, timeout, keyboard, mouse):
     """Verify input in the guest, including DMA ring wrap and slot reclamation."""
     start = len(read_serial(serial))
     qmp.type_command("usbinput.elf")
@@ -297,9 +322,6 @@ def test_usb_input(qmp, process, serial, timeout, hub_depth=0):
     # catches slots that were abandoned instead of disabled and reclaimed.
     for cycle in range(18):
         offset = len(read_serial(serial))
-        mouse = {"driver": "usb-mouse", "bus": "xhci.0", "id": "mouse"}
-        if hub_depth:
-            mouse["port"] = "2" + ".1" * (hub_depth - 1) + ".2"
         qmp.call("device_add", mouse)
         wait_for(process, serial, lambda text: "mouse ready" in text[offset:],
                  timeout, f"USB mouse hotplug cycle {cycle + 1}")
@@ -321,9 +343,6 @@ def test_usb_input(qmp, process, serial, timeout, hub_depth=0):
     qmp.wait_event("DEVICE_DELETED", lambda data: data.get("device") == "keyboard")
     time.sleep(0.3)
     offset = len(read_serial(serial))
-    keyboard = {"driver": "usb-kbd", "bus": "xhci.0", "id": "keyboard"}
-    if hub_depth:
-        keyboard["port"] = "2" + ".1" * hub_depth
     qmp.call("device_add", keyboard)
     wait_for(process, serial, lambda text: "keyboard ready" in text[offset:],
              timeout, "USB keyboard hotplug")
@@ -335,6 +354,124 @@ def test_usb_input(qmp, process, serial, timeout, hub_depth=0):
     qmp.send_key("q")
     wait_for(process, serial, lambda text: task_returned_to_shell(text[offset:]),
              10, "USB probe clean exit after keyboard hotplug")
+
+
+def shell_command(qmp, process, serial, timeout, line):
+    offset = len(read_serial(serial))
+    qmp.type_command(line)
+    text = wait_for(process, serial, lambda t: t[offset:].endswith("\n$ "), timeout, line)
+    return text[offset:].split("\n", 1)[1][:-2].strip()
+
+
+def test_busybox(qmp, process, serial, timeout):
+    for args, marker in (("echo busy-ok", "busy-ok"), ("uname -m", "i386"),
+                         ("cat /etc/hostname", "akaos"), ("ls /bin", "touch"),
+                         ("grep root /etc/passwd", "root:x:0:0:root:/root:/bin/sh")):
+        result = shell_command(qmp, process, serial, timeout, "busybox " + args)
+        if "[elf] linux entry=" not in result or marker not in result.split():
+            raise RuntimeError(f"BusyBox {args} failed: {result!r}")
+    print("PASS: Linux i386 BusyBox echo, uname, cat, ls and grep")
+
+
+def test_stage1(qmp, process, serial, timeout, output):
+    from test_console_scroll import expect_row, load_font, screenshot
+
+    def command(line):
+        return shell_command(qmp, process, serial, timeout, line)
+
+    def key(*names):
+        qmp.send_key(*names)
+        time.sleep(0.12)
+
+    def expect_after(offset, marker):
+        wait_for(process, serial, lambda t: marker in t[offset:], timeout, marker)
+
+    def edit(name, initial):
+        offset = len(read_serial(serial))
+        qmp.type_command("edit /root/note" + name)
+        expect_after(offset, initial)
+
+    result = command("sh /usr/share/akaos/stage1.sh")
+    if "stage1-files-ok" not in result.splitlines():
+        raise RuntimeError(f"stage1.sh failed with {command('echo $?')}, see serial.log")
+    edit("", "New file")
+    for code in ("a", "c", "left", "b"):
+        key(code)
+    key("ctrl", "e")
+    for code in ("ret", "x", "z", "backspace", "up", "down"):
+        key(code)
+    screen = screenshot(qmp, output / "editor.ppm")
+    font = load_font()
+    expect_row(screen, font, 1, "abc")
+    expect_row(screen, font, 2, "x", 1)
+    start = len(read_serial(serial))
+    key("ctrl", "o")
+    expect_after(start, "Saved")
+    key("ctrl", "x")
+    expect_after(start, "\n$ ")
+    # Hold the destination open without writing to it. Replacement must fail,
+    # preserve the original and keep the buffer dirty until discard is confirmed.
+    edit(" 2>> /root/note", "Opened")
+    start = len(read_serial(serial))
+    key("w")
+    key("ctrl", "o")
+    expect_after(start, "Save failed")
+    key("ctrl", "x")
+    expect_after(start, "Unsaved changes")
+    key("ctrl", "x")
+    expect_after(start, "\n$ ")
+    if command("cat /root/note; echo") != "abc\nx":
+        raise RuntimeError("failed edit damaged the original")
+    reboot = command("reboot")
+    if "[boot] kmain entry" not in reboot or "stage1-rebooted" not in reboot:
+        raise RuntimeError("did not reboot with the updated motd")
+    if "/dev/sda / ext2 rw" not in command("cat /proc/mounts"):
+        raise RuntimeError("reboot did not mount the SATA root")
+    if command("cat /root/note; echo; cat /root/dst/old; echo") != "abc\nx\nAlpha\nbeta\nlast":
+        raise RuntimeError("edited or moved file lost after reboot")
+    if "STAGE=restored" not in command("env").splitlines():
+        raise RuntimeError("persistent /etc/profile was not applied")
+    if any(name.startswith(".ag") for name in command("ls /root").split()):
+        raise RuntimeError("temporary file left behind")
+    print("PASS: native commands, error paths, editor pixels, save/discard and SATA reboot with configuration")
+
+
+def test_rootfs(qmp, process, serial, timeout):
+    """Use the guest's own path walker, directory reader and command lookup."""
+    def command(line):
+        offset = len(read_serial(serial))
+        qmp.type_command(line)
+        text = wait_for(process, serial, lambda text: text[offset:].endswith("\n$ "),
+                        timeout, line)[offset:]
+        return text.split("\n", 1)[1][:-2].strip()
+
+    for path, required in (
+        ("/", "bin boot dev etc home lib media mnt opt proc root run sbin srv sys tmp usr var"),
+        ("/bin", "sh ps uname dmesg cp mv rm touch grep"), ("/sbin", "init"),
+        ("/usr", "bin include lib local sbin share src"), ("/usr/bin", "hello free uptime input find edit"),
+        ("/usr/local", "bin lib sbin"), ("/var", "cache lib log spool tmp"),
+        ("/etc", "os-release hostname hosts passwd group profile fstab motd shells"),
+        ("/dev", "tty null"), ("/proc", "version mounts tasks"),
+    ):
+        entries = command("ls " + path).split()
+        if not set(required.split()) <= set(entries) or len(entries) != len(set(entries)):
+            raise RuntimeError(f"incorrect listing for {path}: {entries}")
+        if path == "/" and any(name.endswith(".elf") or name == "init" for name in entries):
+            raise RuntimeError(f"programs still present in /: {entries}")
+    for line, expected in (
+        ("pwd", "/"), ("cat /etc/hostname", "akaos"), ("cd; pwd", "/root"),
+        ("which sh ps init hello.elf", "/bin/sh\n/bin/ps\n/sbin/init\n/usr/bin/hello"),
+        ("cd /var/log; pwd", "/var/log"), ("echo written > sample; cat ../log/sample", "written"),
+        ("cd ../..; pwd", "/"),
+    ):
+        actual = command(line)
+        if actual != expected:
+            raise RuntimeError(f"{line}: expected {expected!r}, got {actual!r}")
+    for line, expected in (("una\t -m", "i386"), ("fdtests", "ALL TESTS PASSED"),
+                           ("/usr/bin/hello", "Hello, World!")):
+        if expected not in command(line).splitlines():
+            raise RuntimeError(f"rootfs command failed: {line}")
+    print("PASS: rootfs layout, mounts, home, PATH, Tab completion and nested file I/O")
 
 
 def test_linux_elf(qmp, process, serial, timeout):
@@ -357,7 +494,7 @@ def test_linux_elf(qmp, process, serial, timeout):
     before = free_pages_kib()
     if "Linux int80 OK" not in command("lxstart") or not command("echo $?").endswith("\n42\n$ "):
         raise RuntimeError("raw Linux write/exit or native wait status failed")
-    marker = "Linux libc OK check Antigravity OS 0.1 i386"
+    marker = "Linux libc OK check AkaOS 0.1 i386"
     for program in ("lxhello", "lxpie", "lxdyn"):
         output = command(program + " check")
         status = command("echo $?")
@@ -393,7 +530,7 @@ def test_user_shell(qmp, process, serial, timeout):
         expected = subprocess.run(["/bin/sh", str(REPO / "tools/sh-cases.sh"), "red", "blue"],
                                   cwd=directory, text=True, capture_output=True, check=True).stdout
     command("cd /tmp")
-    command("sh /sh-cases.sh red blue > result")
+    command("sh /usr/share/akaos/sh-cases.sh red blue > result")
     actual = command("cat result")
     if not actual.endswith("\n" + expected + "$ "):
         raise RuntimeError(f"shell output mismatch: expected {expected!r}, got {actual!r}")
@@ -431,12 +568,13 @@ def test_system_info(qmp, process, serial, timeout, ps2=False):
     text = command("proctest")
     if "=== PROCTEST: ALL PASS ===" not in text or " FAIL" in text:
         raise RuntimeError("in-guest procfs regression failed")
-    for line, result in (("uname", "Antigravity"), ("uname -m", "i386"),
-                         ("uname -r", "0.1"), ("uname -a", "Antigravity 0.1 i386")):
+    for line, result in (("uname", "AkaOS"), ("uname -m", "i386"),
+                         ("uname -r", "0.1"), ("uname -a", "AkaOS 0.1 i386")):
         if not re.search(rf"(?:^|\r?\n){re.escape(result)}\r?\n", command(line)):
             raise RuntimeError(f"incorrect output/argument delivery for {line}")
     text = command("ps")
-    if "PID PPID STATE NAME" not in text or "sh.elf" not in text or "ps.elf" not in text:
+    names = set(re.findall(r"(?m)^\d+ \d+ \w+ (\S+)$", text))
+    if "PID PPID STATE NAME" not in text or not {"sh", "ps"} <= names:
         raise RuntimeError("ps omitted the running program or its waiting shell")
     text = command("free")
     if "total used free" not in text or "Managed page pool" not in text:
@@ -618,9 +756,9 @@ def test_network(qmp, process, serial, timeout):
                     request += data
                 if not request.startswith(b"GET / HTTP/1.0\r\nHost: 10.0.2.2"):
                     raise RuntimeError(f"unexpected HTTP request {request!r}")
-                conn.sendall(b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nAntigravity TCP OK\n")
+                conn.sendall(b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nAkaOS TCP OK\n")
 
-        command(f"net http 10.0.2.2 {tcp.getsockname()[1]}", "Antigravity TCP OK", http)
+        command(f"net http 10.0.2.2 {tcp.getsockname()[1]}", "AkaOS TCP OK", http)
     command("lxnet", "Linux sockets OK")
     qmp.call("set_link", {"name": "eth0", "up": False})
     command("net", "e1000 link down")
@@ -631,17 +769,69 @@ def test_network(qmp, process, serial, timeout):
     print("PASS: E1000, DHCP, ARP, ICMP, DNS/UDP, HTTP/TCP, Linux sockets and link recovery")
 
 
+def usb_devices(args, command):
+    """Use identical buses, ports and speeds for coldplug and QMP replacement."""
+    kind = args.usb_controller
+    controller = "xhci" if kind == "mixed" else kind
+    bus = controller + ".0"
+    if controller in ("xhci", "ehci"):
+        model = "qemu-xhci" if controller == "xhci" else "usb-ehci"
+        command.extend(["-drive", f"if=none,id=bootdisk,format=raw,snapshot=on,file={args.image}",
+                        "-device", f"{model},id={controller}",
+                        "-device", f"usb-storage,bus={bus},port=1,drive=bootdisk,bootindex=1"])
+        if kind == "mixed":
+            command.extend(["-device", "piix3-usb-uhci,id=uhci"])
+    else:
+        # Boot independently of OVMF's support for legacy USB storage. No
+        # xHCI or PS/2 fallback can supply the keystrokes in these tests.
+        command.extend(["-drive", f"if=ide,format=raw,snapshot=on,file={args.image}"])
+        if kind == "companion":
+            command.extend(["-device", "ich9-usb-ehci1,id=companion,addr=1d.7,multifunction=on"])
+            for i in range(3):
+                command.extend(["-device", f"ich9-usb-uhci{i+1},addr=1d.{i},multifunction=on,"
+                                f"masterbus={bus},firstport={2*i}"])
+        else:
+            model = {"uhci": "piix3-usb-uhci", "ohci": "pci-ohci"}[kind]
+            command.extend(["-device", f"{model},id={kind}"])
+    key = {"driver": "usb-kbd", "bus": bus, "id": "keyboard"}
+    mouse = {"driver": "usb-mouse", "bus": bus, "id": "mouse"}
+    if kind == "mixed":
+        key.update(bus="uhci.0", port="1", usb_version=1)
+    if kind in ("uhci", "ohci", "companion"):
+        key["usb_version"] = 1
+    if kind in ("uhci", "ohci"):
+        mouse["usb_version"] = 1
+        key["port"], mouse["port"] = "1", "2"  # avoid QEMU's automatic hub on the last port
+    if kind == "companion":
+        key["port"], mouse["port"] = "5", "2"  # UHCI #3 and native EHCI
+    if args.usb_hub:
+        for depth in range(args.usb_hub_depth):
+            port = "2" + ".1" * depth
+            command.extend(["-device", f"usb-hub,id=hub{depth},bus={bus},port={port}"])
+        key["port"] = port + ".1"
+        mouse["port"] = port + ".2"
+    for device, enabled in ((key, not args.ps2), (mouse, args.usb_input or (args.wayland and not args.ps2))):
+        if enabled:
+            options = [f"{k}={v}" for k, v in device.items() if k != "driver"]
+            command.extend(["-device", ",".join([device["driver"], *options])])
+    return key, mouse
+
+
 def test_boot(args, memory):
     keyboard = "ps2" if args.ps2 else "usb"
+    if args.usb_controller != "xhci":
+        keyboard += "-" + args.usb_controller
     if args.usb_hub:
         keyboard += f"-hub{args.usb_hub_depth}"
+    if args.usb_low_speed:
+        keyboard += "-low-speed"
     output = args.output_dir / f"q35-{keyboard}-{memory}m"
     output.mkdir(parents=True, exist_ok=True)
     serial = output / "serial.log"
     qemu_log = output / "qemu.log"
     console_log = output / "qemu-output.log"
     serial.write_bytes(b"")  # Never accept markers retained by an earlier run.
-    with tempfile.TemporaryDirectory(prefix="antigravity-qmp-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="akaos-qmp-") as temporary:
         qmp_path = Path(temporary) / "qmp.sock"
         command = [
             "qemu-system-x86_64", "-machine", "q35" if args.ps2 else "q35,i8042=off",
@@ -651,26 +841,42 @@ def test_boot(args, memory):
             "-m", str(memory), "-vga", "std", "-display", "none",
             "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf_code}",
             "-drive", f"if=pflash,format=raw,snapshot=on,file={args.ovmf_vars}",
-            "-drive", f"if=none,id=bootdisk,format=raw,snapshot=on,file={args.image}",
-            "-device", "qemu-xhci,id=xhci",
-            "-device", "usb-storage,bus=xhci.0,port=1,drive=bootdisk,bootindex=1",
             "-serial", f"file:{serial}", "-monitor", "none",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
             "-d", "guest_errors", "-D", str(qemu_log),
         ]
-        command.append("-no-shutdown" if args.acpi else "-no-reboot")
+        if args.stage1:
+            # Only the private copy is writable. Never hand QEMU a user's disk.
+            root = Path(temporary) / "root.img"
+            from mk_efi_image import debugfs, persistent
+            seed = argparse.Namespace(rootfs=args.stage1, output=root, upgrade_init=False)
+            persistent(seed)
+            # Leave less than one BusyBox binary free in group 0 so copying it
+            # must allocate across both groups. Nonzero bytes avoid sparse holes.
+            with root.open("rb") as disk:
+                disk.seek(2048 + 12)
+                free = int.from_bytes(disk.read(2), "little")
+            if free < 1024:
+                raise RuntimeError("insufficient space in the first block group")
+            filler = Path(temporary) / "filler"
+            filler.write_bytes(b"x" * ((free - 512) * 1024))
+            debugfs(root, ['write "filler" /var/filler'], cwd=Path(temporary))
+            before = root.read_bytes()
+            persistent(seed)
+            if root.read_bytes() != before:
+                raise RuntimeError("persistent disk was replaced on rebuild")
+            del before
+            command.extend(["-drive", f"if=ide,index=0,format=raw,file={root}"])
+        else:
+            command.append("-no-shutdown" if args.acpi else "-no-reboot")
         if args.network:
             command.extend(["-netdev", "user,id=lan,ipv6=off", "-device", "e1000,id=eth0,netdev=lan"])
-        if args.usb_hub:
-            for depth in range(args.usb_hub_depth):
-                port = "2" + ".1" * depth
-                command.extend(["-device", f"usb-hub,id=hub{depth},bus=xhci.0,port={port}"])
-        if not args.ps2:
-            port = ",port=2" + ".1" * args.usb_hub_depth if args.usb_hub else ""
-            command.extend(["-device", "usb-kbd,bus=xhci.0,id=keyboard" + port])
-        if args.usb_input or (args.wayland and not args.ps2):
-            port = ",port=2" + ".1" * (args.usb_hub_depth - 1) + ".2" if args.usb_hub else ""
-            command.extend(["-device", "usb-mouse,bus=xhci.0,id=mouse" + port])
+        key_device, mouse_device = usb_devices(args, command)
+        if args.usb_low_speed:
+            peer = Path(temporary) / "keyboard.sock"
+            port = 6 if args.usb_controller == "companion" else 2
+            command.extend(["-chardev", f"socket,id=slow,path={peer},server=on,wait=off",
+                            "-device", f"usb-redir,chardev=slow,bus={args.usb_controller}.0,port={port},id=slow"])
         # Retain the exact invocation and all diagnostics for failures.
         (output / "command.json").write_text(json.dumps(command, indent=2) + "\n")
         qmp = None
@@ -686,11 +892,17 @@ def test_boot(args, memory):
                 (output / "usb-topology.txt").write_text(topology)
                 qmp.call("screendump", {"filename": str(output / "boot.ppm")})
                 if not args.boot_only:
-                    # The Linux init writes one line after the two input status lines.
-                    test_text_cursor(qmp, process, serial, output, 3 if args.linux_elf else 2)
+                    # Two input lines, one motd line and optionally the Linux init line.
+                    test_text_cursor(qmp, process, serial, output, 4 if args.linux_elf else 3)
                 expected = 0 if args.ps2 else 1
                 if f"Native USB keyboards at startup: {expected}" not in read_serial(serial):
                     raise RuntimeError("startup native USB count does not match attached devices")
+                if args.busybox:
+                    test_busybox(qmp, process, serial, args.timeout)
+                if args.stage1:
+                    test_stage1(qmp, process, serial, args.timeout, output)
+                if args.rootfs:
+                    test_rootfs(qmp, process, serial, args.timeout)
                 if args.user_shell:
                     test_user_shell(qmp, process, serial, args.timeout)
                 if args.network:
@@ -702,8 +914,9 @@ def test_boot(args, memory):
                 if args.sysinfo:
                     test_system_info(qmp, process, serial, args.timeout, args.ps2)
                 if args.usb_input:
-                    test_usb_input(qmp, process, serial, args.timeout,
-                                   args.usb_hub_depth if args.usb_hub else 0)
+                    check_usb_status(qmp, process, serial, args.timeout, args.usb_controller, 1)
+                    test_usb_input(qmp, process, serial, args.timeout, key_device, mouse_device)
+                    check_usb_status(qmp, process, serial, args.timeout, args.usb_controller, 0)
                 if not args.boot_only:
                     start = len(read_serial(serial))
                     qmp.type_command("echo boot-ok")
@@ -729,6 +942,21 @@ def test_boot(args, memory):
                              lambda text: re.search(r"(?:^|\r?\n)Hello, World!\r?\n", text[start:])
                              and re.search(r"(?:^|\r?\n)\$ ", text[start:]),
                              10, "RAM ext2 readback after the redirected write")
+                if args.usb_low_speed:
+                    from usb_low_speed import keyboard as low_speed_keyboard
+                    with low_speed_keyboard(peer, args.timeout) as type_command:
+                        topology = qmp.call("human-monitor-command", {"command-line": "info usb"})
+                        (output / "usb-low-speed.txt").write_text(topology)
+                        if not re.search(r"Speed 1[.]5 Mb/s, .*ID: slow", topology):
+                            raise RuntimeError("missing 1.5 Mb/s test keyboard")
+                        start = len(read_serial(serial))
+                        type_command("echo slow")
+                        wait_for(process, serial, lambda text: "\nslow\n$ " in text[start:],
+                                 5, "low-speed interrupt IN keyboard typing")
+                        check_usb_status(qmp, process, serial, args.timeout, args.usb_controller, 0, 2)
+                    time.sleep(0.5)
+                    check_usb_status(qmp, process, serial, args.timeout, args.usb_controller, 0)
+                    print("PASS: low-speed hotplug, output LED, shell typing and disconnect")
                 qmp.call("screendump", {"filename": str(output / "shell.ppm")})
                 status = qmp.call("query-status")
                 if status.get("status") != "running":
@@ -752,13 +980,26 @@ def test_boot(args, memory):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-    extra = ", USB mouse/wheel/ring-wrap/hotplug" if args.usb_input else ""
-    print(f"PASS: q35 USB boot, {keyboard.upper()} keyboard{extra}, {memory} MiB RAM; artifacts: {output}")
+        if args.stage1:
+            subprocess.run(["e2fsck", "-fn", root], check=True)
+            def contents(disk, path):
+                return subprocess.check_output(["debugfs", "-R", "cat " + path, disk])
+            binary = contents(args.stage1, "/usr/local/bin/busybox")
+            if len(binary) < 300000 or contents(root, "/root/large") != binary:
+                raise RuntimeError("double-indirect file copy did not match after reboot")
+            with root.open("rb") as disk:
+                disk.seek(2048 + 12)
+                if int.from_bytes(disk.read(2), "little"):
+                    raise RuntimeError("cross-group allocation was not exercised")
+            print("PASS: clean ext2 metadata and byte-identical cross-group copy after reboot")
+    extra = ", USB mouse/wheel/stress/hotplug" if args.usb_input else ""
+    boot = "USB" if args.usb_controller in ("xhci", "mixed", "ehci") else "SATA"
+    print(f"PASS: q35 {boot} boot, {keyboard.upper()} keyboard{extra}, {memory} MiB RAM; artifacts: {output}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, default=REPO / "antigravity-efi.img")
+    parser.add_argument("--image", type=Path, default=REPO / "akaos-efi.img")
     parser.add_argument("--ovmf-code", type=Path, default=REPO / "ovmf/OVMF_CODE.4m.fd")
     parser.add_argument("--ovmf-vars", type=Path, default=REPO / "ovmf/OVMF_VARS.4m.fd")
     parser.add_argument("--output-dir", type=Path, default=REPO / "build/uefi-smoke")
@@ -766,12 +1007,19 @@ def main():
     parser.add_argument("--timeout", type=float, default=45)
     parser.add_argument("--boot-only", action="store_true", help="skip typing shell commands")
     parser.add_argument("--ps2", action="store_true", help="use PS/2 keyboard instead of USB")
+    parser.add_argument("--usb-controller", choices=("xhci", "uhci", "ohci", "ehci", "companion", "mixed"),
+                        default="xhci", help="select USB input controller (UHCI/OHCI/companion boot via SATA)")
     parser.add_argument("--usb-input", action="store_true",
                         help="verify USB keyboard/mouse/wheel, ring wrap and hotplug (requires usbinput.elf)")
+    parser.add_argument("--usb-low-speed", action="store_true",
+                        help="hotplug a simulated 1.5 Mb/s keyboard (requires QEMU usb-redir)")
     parser.add_argument("--usb-hub", action="store_true",
                         help="attach the tested keyboard and mouse through a USB hub (requires --usb-input)")
     parser.add_argument("--usb-hub-depth", type=int, default=1,
                         help="number of nested USB hubs, from 1 to 5 (default: 1)")
+    parser.add_argument("--stage1", type=Path, help="copy a test root onto a disposable SATA disk and reboot")
+    parser.add_argument("--busybox", action="store_true", help="execute static Linux i386 BusyBox applets")
+    parser.add_argument("--rootfs", action="store_true", help="check Linux-style directories and command paths")
     parser.add_argument("--user-shell", action="store_true", help="compare shell scripts with /bin/sh")
     parser.add_argument("--linux-elf", action="store_true", help="check Linux i386 binaries and native shell interoperability")
     parser.add_argument("--network", action="store_true", help="test an E1000 with local DNS and HTTP peers")
@@ -781,9 +1029,20 @@ def main():
     parser.add_argument("--acpi", action="store_true",
                         help="test shell ACPI reboot and S5 shutdown")
     args = parser.parse_args()
+    if args.stage1 and (args.usb_controller != "xhci" or args.acpi or not args.stage1.is_file()):
+        parser.error("--stage1 requires a seed image, xHCI and a rebootable VM")
+    if args.usb_low_speed and (args.usb_controller not in ("uhci", "ohci", "companion") or
+                               args.usb_input or args.boot_only or args.wayland):
+        parser.error("--usb-low-speed needs UHCI, OHCI or companion and a free second port")
+    if args.usb_controller != "xhci" and args.ps2:
+        parser.error("--ps2 requires the default xHCI topology")
+    if args.usb_controller not in ("xhci", "mixed") and args.sysinfo:
+        parser.error("--sysinfo adds a second keyboard on xHCI")
+    if args.usb_controller in ("ehci", "companion", "mixed") and args.usb_hub:
+        parser.error("--usb-hub requires the xHCI, UHCI or OHCI topology")
     if args.usb_input and (args.ps2 or args.boot_only):
         parser.error("--usb-input requires USB input and shell commands")
-    if (args.sysinfo or args.user_shell or args.linux_elf or args.acpi or args.wayland or args.network) and args.boot_only:
+    if (args.stage1 or args.busybox or args.rootfs or args.sysinfo or args.user_shell or args.linux_elf or args.acpi or args.wayland or args.network) and args.boot_only:
         parser.error("shell tests require shell commands")
     if args.usb_hub and not args.usb_input:
         parser.error("--usb-hub requires --usb-input")

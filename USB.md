@@ -1,27 +1,46 @@
-# USB 输入支持
+# USB 存储和输入支持
 
-Antigravity OS 的现代 USB 输入路径使用 xHCI 主控制器和 HID 类驱动。
-本次实现面向键盘、相对移动鼠标和 USB 集线器；它不是通用的 USB 设备驱动集合。
-USB 存储、UAS、音频、摄像头、网络、蓝牙及厂商专有设备尚无内核类驱动。
-UEFI 从 USB 启动时，仍由固件将根文件系统加载到 RAM，内核不通过 USB 存储访问启动盘。
+## 第四阶段的 x86-64 存储
+
+`make runreal` 使用两块虚拟 USB 盘，分别用于 UEFI 引导和持久根目录。`make runusb` 将同样的第四阶段系统写到一块 USB 盘上，使用独立的 EFI 和 ext2 分区。**写盘会覆盖目标盘原有数据**，操作步骤见 [单 U 盘启动](UEFI.md#第四阶段单-u-盘启动)。
+
+`root=/dev/usb0` 选择 xHCI 上符合条件的 USB 大容量存储设备。支持 BOT、LUN 0 和 512 字节逻辑扇区，暂不支持 UAS。驱动可从整盘、MBR 的 0x83 分区或 GPT 的 Linux 文件系统分区中识别卷标为 `AKAOS` 或 `ANTIGRAVITY` 的干净 ext2 根卷。后续读写限定在选中的范围内。`make test-xhci` 覆盖卷标、文件系统状态、GPT 校验和与分区边界，`make test-stage4-usb` 覆盖 QEMU 单盘重启。
+
+## i386 输入支持
+
+AkaOS 的 32 位内核支持 UHCI、OHCI、EHCI 和 xHCI 控制器上的 USB 键盘、相对移动鼠标及集线器。
+各控制器共用 HID 解码、按键重复、锁定灯和输入队列。PS/2 输入仍可用。
+内核尚无 USB 存储、UAS、音频、摄像头、网络、蓝牙及厂商专有设备的类驱动。
+从 USB 启动时，UEFI 加载器将根文件系统读入 RAM，重启后写入内容会丢失。
 
 ## 主控制器和拓扑
 
-- 管理一台 PCI xHCI 控制器，最多 16 个设备 slot、32 个 HID 输入端点。
-- 每个设备使用独立的 EP0 控制传输环，各输入端点也有独立传输环和报告缓冲区。
-- 同时枚举同一设备中的多个 HID 接口，允许复合键鼠和多个输入设备并存。
-- 支持根端口及 USB 2 集线器下的设备，已验证两层集线器拓扑；实现将级联深度限制为 5 层。
-- 已实现 SuperSpeed 端口和 USB 3 集线器处理路径，尚未完成运行时验证。
-- 维护端口连接状态，处理设备连接、移除与重新枚举；移除时释放已按下的键和鼠标按钮。
-- 定时中断执行有界的事件处理、报告提交和按键重复；按键重复依赖经过的时间，不依赖设备重复发送报告。
-- 拓扑扫描、枚举及错误恢复在读取键盘或鼠标的进程上下文中执行，不在定时中断内阻塞。
-  没有进程读取输入时，已配置设备仍可产生输入事件，但新设备枚举及移除清理须等待输入服务被调用。
+| 控制器 | 已实现的输入路径 | 已通过的 QEMU 验证 |
+|---|---|---|
+| UHCI | USB 1.x 低速和全速，使用 PCI I/O 端口 | 全速键鼠直连、两层全速集线器、模拟低速键盘 |
+| OHCI | USB 1.x 低速和全速，使用 MMIO 和 HCCA | 全速键鼠直连、两层全速集线器、模拟低速键盘 |
+| EHCI | USB 2.0 高速，根端口低速和全速设备转交给配套控制器 | 同一控制器上的 USB 启动盘和高速键鼠、ICH9 的 EHCI 与三台 UHCI |
+| xHCI | 独立的设备槽和传输环，可与旧控制器同时运行 | 直连、两层全速集线器、xHCI 鼠标和 UHCI 键盘并用 |
 
-内核仍是 32 位；xHCI 控制器 MMIO 必须位于 4 GiB 以下，DMA 缓冲区使用低地址内存。
+在 shell 运行 `input` 或 `cat /proc/input` 可查各类控制器运行数量及当前键鼠接口总数。
+启动行 `Native USB keyboards at startup: N` 只记录初始枚举结果。若需确定键盘接在哪台控制器上，
+可在 `dmesg.elf` 或串口日志中查看带有 `uhci`、`ohci`、`ehci`、`xhci` 前缀的 `keyboard ready` 和 `mouse ready`。
+
+- `arch/usb.c` 先启动 xHCI，再接管 EHCI 共享端口，随后依次扫描 UHCI 和 OHCI 的所有 PCI 功能。
+  直接接在 EHCI 根端口上的低速、全速设备需要可用的配套控制器。经高速集线器的分割事务已实现，尚待实机验证。
+- UHCI、OHCI 和 EHCI 最多共用 8 台控制器、32 个设备地址和 16 个周期输入端点。每台控制器独占 4 个 4 KiB DMA 页。
+  集线器占用设备地址和状态通知端点。已分配地址的存储等设备保留地址，避免重复复位。
+  只解析首个配置和接口的默认备用设置，每个接口使用一个中断 IN 端点。配置和报告描述符各限 4096 字节。
+- xHCI 另有 1 台控制器、16 个设备槽和 32 个输入端点的上限。每个设备使用独立的 EP0 控制传输环，
+  各输入端点也有独立传输环和报告缓冲区。SuperSpeed 输入和 USB 3 集线器路径尚未验证。
+- 两组驱动都支持多个 HID 接口、热插拔及最多五层集线器，每台外接集线器最多 15 个端口。
+  拔出设备时释放已按下的键和鼠标按钮。旧控制器上的集线器若无法恢复状态通知端点，会改为每秒查询端口状态。
+- 定时中断只做有界的完成处理、报告提交和按键重复。枚举、错误恢复及锁定灯同步由进程读取输入时推进。
+  无进程读取输入时，已配置设备仍可产生事件，新设备枚举和移除清理须等到输入服务被调用。
+
+内核使用低地址 DMA 内存。控制器 MMIO 必须位于 4 GiB 以下，OHCI、EHCI 还需避开低 192 MiB 的内核和用户地址区。
 若固件将控制器分配到高地址，可在固件设置中关闭 Above 4G Decoding 后重试。
-枚举和控制传输的等待当前使用 PIT 通道 2（I/O 端口 `0x61`、`0x42`、`0x43`），
-因此目标机器需要可用的兼容 PIT；只有 HPET 或其他计时器而无可用 PIT 的平台尚未覆盖。
-当前实现有明确资源上限，不保证支持所有控制器、所有 USB 拓扑或所有 HID 描述符。
+硬件等待使用 PIT 通道 2（I/O 端口 `0x61`、`0x42`、`0x43`），需要可用的兼容 PIT。
 
 ## HID 输入
 
@@ -36,7 +55,7 @@ USB 键盘的锁定灯使用 HID `SET_REPORT(Output)` 更新，支持报告 ID�
 顺序及填充位；boot protocol 使用标准一字节 LED 报告。含厂商 Data 字段的共享
 Output 报告不会被发送，以免改写设备配置。灯光输出失败时停止该接口的灯光更新；
 不支持锁定灯的设备仍可输入。这里的灯光指 Num/Caps/Scroll 指示灯，不包括 RGB 背光。
-可选的灯光/Idle 请求超时会先停止并恢复 EP0；只有确认控制器已归还传输环后才复用缓冲区，
+xHCI 的可选灯光/Idle 请求超时会先停止并恢复 EP0；只有确认控制器已归还传输环后才复用缓冲区，
 若无法确认 DMA 已停止则停用控制器。主机回归覆盖 STALL、持续 NAK 超时及恢复后的输入。
 
 解析器最多接受 256 字节的输入报告、8 个报告 ID、32 个输入字段及每字段 16 个显式 Usage。
@@ -49,48 +68,34 @@ Output 报告不会被发送，以免改写设备配置。灯光输出失败时�
 ## 构建与验证
 
 ```sh
-make all
 make efi
-make test-uefi
-make test-usb-hid
-make test-input
-make test-xhci
+make test-usb-legacy-host
+make test-usb-legacy
 make test-usb
+make test-usb-low-speed
 ```
 
-`make test-uefi` 是现有 UEFI 启动及 shell 输入回归：使用 USB 启动盘、
-关闭 PS/2 的 USB 键盘，在 256 MiB 和 4608 MiB RAM 下检查启动、命令输入和内存 ext2 读写。
-该测试本身不覆盖所有新增 USB 功能。`make test-usb` 另外运行 HID 主机测试和
-QEMU 键鼠输入测试；`make test-usb-hid` 单独运行 HID 主机测试。
+- `make test-usb-legacy-host` 用 ASan/UBSan 运行总线模型和实际 HID 解码器，检查畸形描述符、
+  复合设备、boot 协议回退、LED 请求失败、周期调度、端点故障、集线器查询及拔插后的资源回收。
+- `make test-usb-legacy` 包含上述主机测试和表中的旧控制器及混合拓扑测试。
+  UHCI、OHCI 和 ICH9 配套控制器测试使用 SATA 启动盘，禁用 PS/2 和 xHCI，单独验证 USB 输入。
+  EHCI 直连测试仅用一块 USB 启动盘，在 256 和 4608 MiB RAM 下运行。其余旧控制器测试使用 256 MiB。
+- `make test-usb` 还运行 HID、键盘、PS/2 鼠标和 xHCI 主机模型，以及 xHCI 直连 256/4608 MiB、
+  两层集线器 256 MiB 测试。完整键鼠测试检查锁定灯、按键重复、滚轮、320 次移动、18 轮鼠标热插拔、
+  拔出设备时释放 Shift 和鼠标按键、实时接口计数、shell 执行和 RAM ext2 写入读回。
+- `make test-usb-low-speed` 需要 QEMU 的 `usb-redir` 组件。测试在本地套接字模拟 1.5 Mb/s 键盘，
+  在 UHCI、OHCI 和 ICH9 配套控制器上检查热插入、Num Lock 输出、输入 `echo slow` 和拔出后计数恢复。
+  测试不访问物理 USB 设备。
 
-本次已通过的验证：
+单独复测某种控制器可在 `make efi` 后执行以下命令。可将 `companion` 换成 `uhci`、`ohci`、`ehci`、`mixed` 或 `xhci`。
 
-- `make efi` 成功构建完整镜像。
-- `python3 tools/test_usb_hid.py` 通过 HID 描述符和报告测试，包括复合设备的 4 个报告 ID、
-  NKRO 位图、boot 回退，以及未知或截断报告不改变已保存输入状态；另外通过 100,000 组随机输入。
-  使用 AddressSanitizer 和 UndefinedBehaviorSanitizer 检查内存访问及未定义行为。
-- `tools/test_uefi_boot.py --usb-input` 在 256 MiB 和 4608 MiB RAM 下通过完整 guest 测试，
-  覆盖键鼠并用、鼠标按钮、滚轮、320 份鼠标报告的传输环回绕、18 轮鼠标热插拔
-  （超过 16 个 slot 上限）、按住鼠标按钮和 Shift 后拔出设备的状态释放。
-  测试还执行 shell 命令并验证 RAM 根文件系统写入与读回。
-- 相同 guest 测试通过 `--usb-hub --memory 256` 验证了一层 USB 2 集线器路径；
-  最新镜像通过 `--usb-hub --usb-hub-depth 2 --memory 256` 验证了两层 USB 2 集线器路径。
-- 最新镜像的 4608 MiB 直连完整回归通过，记录位于
-  `build/usb-input-final/q35-usb-4608m/`；两层集线器回归记录位于
-  `build/usb-hub-final/q35-usb-hub2-256m/`，其中 `usb-topology.txt` 保存实际 QEMU 拓扑。
-- 未认领设备（例如启动用 USB 存储）不会重复重置；此修订后的完整两层集线器
-  回归记录位于 `build/usb-final/q35-usb-hub2-256m/`。
-- 按住键后即使端点不再发送新报告，主机仍能生成重复输入；松开后重复停止。
-  此断言和完整两层集线器回归通过，记录位于 `build/usb-repeat-final/q35-usb-hub2-256m/`。
-- PS/2 输入回归在 256 MiB RAM 下通过，记录位于 `build/usb-ps2-final/`。
+```sh
+python3 tools/test_uefi_boot.py --usb-controller companion --usb-input --memory 256
+```
 
-早期直连测试记录位于 `build/usb-input-smoke-18/`，单层集线器记录位于
-`build/usb-hub-smoke/`。测试环境的 QEMU 11.1.3 `usb-kbd` / `usb-mouse` 设备仅接受
-USB 1 / USB 2 版本，无法提供 SuperSpeed 输入测试设备；因此 SuperSpeed 输入和 USB 3
-集线器处理路径仍未验证，不记为通过。三至五层集线器及具体真机兼容性也尚未验证。
-串口日志中的 `xhci`、`usb` 信息可用于确认控制器初始化和设备枚举状态。
-
-EHCI/UHCI 旧路径仍保留，尚未达到与本 xHCI 输入路径相同的功能范围。
+旧控制器的 Make 测试记录在 `build/usb-legacy/`，xHCI 测试及直接运行脚本的默认目录为 `build/uefi-smoke/`。
+可在对应子目录查看 `command.json`、`serial.log`、`usb-topology.txt` 及截图。低速键盘插入后的拓扑见 `usb-low-speed.txt`。
+本次 QEMU 两层集线器的实际速率均为 12 Mb/s。真实低速设备、EHCI 高速集线器分割事务、三至五层级联和具体真机仍待验证。
 
 ## Dell Vostro 3471 实机问题修复
 
@@ -117,7 +122,7 @@ EHCI/UHCI 旧路径仍保留，尚未达到与本 xHCI 输入路径相同的功�
 记录位于 `build/usb-realhw-final/q35-ps2-256m/`。
 HID、键盘/PS/2 鼠标和 xHCI 主机测试全部通过 ASan/UBSan；xHCI 模型包含 10 个检查场景。
 
-最新可启动镜像是仓库根目录 `antigravity-efi.img`。重新写入启动 U 盘后，先检查
+执行 `make efi` 会在仓库根目录生成 `akaos-efi.img`。重新写入启动 U 盘后，先检查
 Num Lock 是否点亮、Caps Lock 能否切换指示灯和字母大小写，再检查鼠标移动、左右键和滚轮。
 如果仍无输入，串口启动日志中的 `xhci` PCI/MMIO/根端口状态可用来区分控制器接管、
 供电/连接及枚举失败；锁定灯不亮本身不足以判断 USB 是否供电。
@@ -143,7 +148,7 @@ Num Lock 是否点亮、Caps Lock 能否切换指示灯和字母大小写，再�
 - GOP 文本控制台新增等待输入时显示的软件下划线光标，并修复反向滚屏。
   `make test-fbcon` 检查光标移动、删除、像素恢复和滚屏；UEFI 回归还直接检查截图。
 
-启动进入 shell 后保留 `USB keyboards detected: N`；若控制器不可用则显示
+启动进入 shell 后显示 `Native USB keyboards at startup: N`。若所有控制器均不可用则显示
 `USB input controller unavailable.`。这样在无法输入 `dmesg.elf` 时仍可确认初始枚举
 结果。该计数是启动时的 HID 键盘接口快照，热插拔后不会更新此行。
 此修订仍需在 Vostro 3471 上重新写入镜像后复测，模拟器通过不代表实机已经恢复。
@@ -162,7 +167,7 @@ Num Lock 是否点亮、Caps Lock 能否切换指示灯和字母大小写，再�
 
 ## 实机提示 USB input controller unavailable
 
-这条提示表示 xHCI 控制器未启动成功，或在启动时枚举设备的过程中被停用；
+这条提示表示所有 USB 控制器都未启动成功，或在启动枚举过程中被停用。
 仅凭这一行无法区分 PCI/MMIO 配置、固件交接、控制器超时和 DMA 恢复失败。
 此轮反馈已确认发生在实体电脑，具体失败分支仍需用更新后的镜像复测。
 
@@ -175,11 +180,11 @@ Detail: 0xXXXXXXXX PCI: 0xDDDDVVVV
 MMIO: 0xHHHHHHHHLLLLLLLL
 ```
 
-`Detail` 是失败分支保存的寄存器状态或参数；`PCI` 的高 16 位为设备 ID，
+xHCI 的 `Detail` 是失败分支保存的寄存器状态或参数。旧控制器的 `Detail` 为原始 PCI BAR 值。`PCI` 的高 16 位为设备 ID，
 低 16 位为厂商 ID；`MMIO` 保留控制器 BAR 的完整 64 位地址。
 若 `MMIO` 的高 32 位非零，还会提示在固件中关闭 Above 4G Decoding，
 因为当前 32 位内核无法访问 4 GiB 以上的控制器寄存器。
-重新写入 `antigravity-efi.img` 后，如仍出现提示，请记录这四行及电脑型号。
+重新写入 `akaos-efi.img` 后，如仍出现提示，请记录这四行及电脑型号。
 
 本次同时调整 BIOS ownership 交接兼容性及 CNR 等待顺序：先请求固件交接，
 再等待控制器就绪；BIOS 在 2.5 秒内未释放时尝试强制取得 OS ownership，
@@ -215,7 +220,7 @@ scratchpad 静态池现扩充至 64 个 4 KiB 页，比原来增加 128 KiB BSS�
 主机模型新增 0/1/31/32/34/64 页、非零页数后重新初始化为 0 页，以及
 65/1023 页拒绝场景，检查控制器启动前的地址链、页对齐、地址唯一性和清零。
 相同测试在旧驱动上准确复现 34 页时的 `0x22` 错误，修复后 34 个场景全部
-通过 ASan/UBSan。根目录 `antigravity-efi.img` 已重新构建；实体电脑需要
+通过 ASan/UBSan。根目录 `akaos-efi.img` 已重新构建；实体电脑需要
 重新写入此镜像后复测，当前结果只确认已消除这一容量限制。
 
 新镜像也已通过 QEMU 直连 256/4608 MiB 完整输入回归，包括键盘、鼠标、

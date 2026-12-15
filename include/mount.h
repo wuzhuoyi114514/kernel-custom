@@ -13,6 +13,7 @@ struct vfs_fs_type;
  * `root` is the vfs_node describing the root of this filesystem.
  */
 typedef struct mount_entry {
+    char source[32];              /* device or backing store for /proc/mounts */
     char             mountpoint[VFS_NAME_MAX + 64]; /* absolute path, e.g. /mnt/ram */
     struct vfs_fs_type *type;                       /* driver that created it      */
     vfs_filesystem_t *fs;                           /* filesystem instance         */

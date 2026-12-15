@@ -3,6 +3,9 @@
 
 #include <stddef.h>
 #include <syscall.h>
+#ifdef __x86_64__
+#include <time.h>
+#endif
 
 #ifndef __pid_t_defined
 #define __pid_t_defined
@@ -65,16 +68,20 @@ static inline char *getcwd(char *buf, size_t size) {
 }
 
 static inline void *sbrk(intptr_t increment) {
-    int current = sys_brk(NULL);
-    if (increment == 0) return (void *)(uint32_t)current;
-    int ret = sys_brk((void *)((uint32_t)current + (uint32_t)increment));
-    if (ret < 0) return (void *)-1;
-    return (void *)(uint32_t)current;
+    intptr_t current = sys_brk(NULL);
+    if (increment && sys_brk((void *)((uintptr_t)current + increment)) < 0)
+        return (void *)-1;
+    return (void *)current;
 }
 
 static inline unsigned int sleep(unsigned int seconds) {
+#ifdef __x86_64__
+    struct timespec request = {seconds, 0};
+    return nanosleep(&request, NULL) ? seconds : 0;
+#else
     (void)seconds;
     return 0;
+#endif
 }
 
 static inline pid_t getpgid(pid_t pid) {

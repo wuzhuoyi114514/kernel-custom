@@ -42,10 +42,19 @@ struct usb_hid_state {
  * Initialize once before descriptor parsing. Failed parses retain boot fallback.
  * Do not initialize a live state: release it first to release held input.
  * Descriptor parsing uses a shared scratch area: serialize parser calls, as
- * xHCI enumeration already does. Report processing can run independently. */
+ * usb_poll does for all host controllers. Report processing can run independently. */
 void usb_hid_init(struct usb_hid_state *state, uint8_t protocol);
 int usb_hid_parse_descriptor(struct usb_hid_state *state,
                              const uint8_t *descriptor, uint32_t length);
+/* Enumeration and lock LEDs use the same class requests on every transport.
+ * A transport supplies a DMA-safe scratch buffer and a synchronous EP0 call. */
+typedef int (*usb_control_fn)(uint32_t device, uint8_t type, uint8_t request,
+                              uint16_t value, uint16_t index, uint16_t bytes, void *buffer);
+int usb_hid_configure(struct usb_hid_state *state, uint8_t protocol, uint8_t interface,
+                      uint16_t length, uint16_t capacity, uint32_t device,
+                      usb_control_fn control, uint8_t *scratch);
+int usb_hid_set_leds(const struct usb_hid_state *state, uint8_t leds, uint8_t interface,
+                     uint32_t device, usb_control_fn control, uint8_t *scratch);
 void usb_hid_report(struct usb_hid_state *state, const uint8_t *data, uint32_t length);
 void usb_hid_release(struct usb_hid_state *state);
 /* Elapsed milliseconds, independent of the device's interrupt/report cadence. */

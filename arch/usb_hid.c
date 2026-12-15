@@ -209,7 +209,7 @@ static void parse_leds(struct usb_hid_state *state, const struct globals *global
 
 int usb_hid_parse_descriptor(struct usb_hid_state *state, const uint8_t *data, uint32_t length) {
     /* Parsing occurs at enumeration, before any report is accepted. Keep boot
-     * fallback intact on malformed or unsupported descriptors. The xHCI busy
+     * fallback intact on malformed or unsupported descriptors. The USB busy
      * gate serializes enumeration; this scratch workspace is non-reentrant.
      * Keep it off the 4 KiB process kernel stack used during hotplug. */
     static struct usb_hid_state next;
@@ -450,4 +450,36 @@ void usb_hid_tick(struct usb_hid_state *state, uint32_t elapsed_ms) {
     /* At most one repeat per poll; long scheduling gaps cannot flood input. */
     feed_key(state->repeat_key, 0);
     state->repeat_ms = REPEAT_RATE_MS;
+}
+
+int usb_hid_configure(struct usb_hid_state *state, uint8_t protocol, uint8_t interface,
+                      uint16_t length, uint16_t capacity, uint32_t device,
+                      usb_control_fn control, uint8_t *scratch) {
+    int boot = protocol == USB_PROTOCOL_KEYBOARD || protocol == USB_PROTOCOL_MOUSE;
+    usb_hid_init(state, protocol);
+    int parsed = length && length <= 4096 &&
+        control(device, 0x81, 6, 0x2200, interface, length, scratch) == length &&
+        usb_hid_parse_descriptor(state, scratch, length) && state->report_bytes <= capacity;
+    if (parsed && boot && control(device, 0x21, 11, 1, interface, 0, NULL) < 0) parsed = 0;
+    if (!parsed) {
+        if (!boot || control(device, 0x21, 11, 0, interface, 0, NULL) < 0) return 0;
+        /* Only switch the decoder once SET_PROTOCOL(Boot) succeeded. */
+        usb_hid_init(state, protocol);
+        if (state->report_bytes > capacity) return 0;
+    }
+    (void)control(device, 0x21, 10, 0, interface, 0, NULL); /* SET_IDLE is optional. */
+    return 1;
+}
+
+int usb_hid_set_leds(const struct usb_hid_state *state, uint8_t leds, uint8_t interface,
+                     uint32_t device, usb_control_fn control, uint8_t *scratch) {
+    int sent = 0;
+    for (uint32_t i = 0; i < state->led_count; i++) {
+        uint32_t bytes = usb_hid_led_report(state, i, leds, scratch, USB_HID_MAX_REPORT_BYTES);
+        if (!bytes) continue;
+        if (control(device, 0x21, 9, 0x200u | state->leds[i].id, interface, bytes, scratch) < 0)
+            return -1;
+        sent++;
+    }
+    return sent;
 }

@@ -63,12 +63,8 @@ static inline void sys_exit(int status) {
 }
 
 static inline void sys_yield(void) {
-    __asm__ __volatile__(
-        "int $0x80"
-        :
-        : "a"(SYS_YIELD)
-        : "memory"
-    );
+    int result;
+    __asm__ volatile("int $0x80" : "=a"(result) : "a"(SYS_YIELD) : "memory");
 }
 
 static inline int sys_read(int fd, void *buf, uint32_t len) {
@@ -248,8 +244,50 @@ static inline int sys_mouse_read(struct mouse_event *ev) {
 #define SYS_SEND_FD      53
 #define SYS_RECV_FD      54
 #define SYS_SOCKETCALL   55
+#define SYS_UNLINK       56
+#define SYS_RMDIR        57
+#define SYS_RENAME       58
+#define SYS_TOUCH        59
+#define SYS_SYNC         60
+#define SYS_TTY_MOVE     61
 
-static inline int sys_socketcall(unsigned op, const uint32_t *args) {
+static inline int sys_tty_move(unsigned col, unsigned row) {
+    int ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(SYS_TTY_MOVE), "b"(col), "c"(row) : "memory");
+    return ret;
+}
+
+static inline int sys_unlink(const char *path) {
+    int ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(SYS_UNLINK), "b"(path) : "memory");
+    return ret;
+}
+
+static inline int sys_rmdir(const char *path) {
+    int ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(SYS_RMDIR), "b"(path) : "memory");
+    return ret;
+}
+
+static inline int sys_rename(const char *old, const char *path) {
+    int ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(SYS_RENAME), "b"(old), "c"(path) : "memory");
+    return ret;
+}
+
+static inline int sys_touch(const char *path, int create) {
+    int ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(SYS_TOUCH), "b"(path), "c"(create) : "memory");
+    return ret;
+}
+
+static inline int sys_sync(void) {
+    int ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(SYS_SYNC) : "memory");
+    return ret;
+}
+
+static inline int sys_socketcall(unsigned op, const uintptr_t *args) {
     int result;
     __asm__ volatile("int $0x80" : "=a"(result) : "a"(SYS_SOCKETCALL), "b"(op), "c"(args) : "memory");
     return result;
@@ -434,8 +472,8 @@ static inline int sys_dup2(int oldfd, int newfd) {
     return ret;
 }
 
-static inline int sys_brk(void *brk) {
-    int ret;
+static inline intptr_t sys_brk(void *brk) {
+    intptr_t ret;
     __asm__ __volatile__(
         "int $0x80"
         : "=a"(ret)
@@ -573,7 +611,7 @@ struct mmap_args {
 
 static inline void *sys_mmap(void *addr, uint32_t length, int prot, int flags, int fd, uint32_t offset) {
     struct mmap_args args = {addr, length, prot, flags, fd, offset};
-    uint32_t ret;
+    uintptr_t ret;
     __asm__ __volatile__(
         "int $0x80"
         : "=a"(ret)

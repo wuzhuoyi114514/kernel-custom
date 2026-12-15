@@ -136,11 +136,15 @@ bool ahci_init(void)
         return false;
     }
     g_hba = (volatile struct ahci_hba_mem *)(uintptr_t)base;
+#ifdef AG_NATIVE64
+    if (!paging_map_mmio64(base, 0x2000)) return false;
+#else
     for (uint32_t offset = 0; offset < 0x2000; offset += 0x1000) {
         uint32_t address = ((uint32_t)base & ~0xFFFu) + offset;
         page_map(kernel_pd, address, address, PAGE_WRITE | PAGE_PCD | PAGE_PWT);
     }
     paging_switch_directory(kernel_pd);
+#endif
 
     /* Firmware may continue servicing the controller in SMM until OS
      * ownership is requested. Do not touch its DMA engines before handoff. */

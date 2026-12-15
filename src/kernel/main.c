@@ -1,5 +1,5 @@
 /*
- * src/kernel/main.c — Antigravity OS kernel entry point and core logic.
+ * src/kernel/main.c — AkaOS kernel entry point and core logic.
  *
  * This file contains:
  *   - kmain(): kernel initialization (GDT, IDT, memory, VFS, framebuffer, etc.)
@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include "ext2.h"
 #include "ata.h"
+#include "auto_user.h"
 #include "disk.h"
 #include "debug.h"
 #include "keyboard.h"
@@ -31,6 +32,9 @@
 #include "gdt.h"
 #include "shell_api.h"
 #include "syscall.h"
+#include <initqueue.h>
+int native_init_active;
+static unsigned init_clock;
 #include "vfs.h"
 #include "fd.h"
 #include "mount.h"
@@ -56,8 +60,9 @@
 #define SHELL_BUF_SIZE 256
 #define MAX_HISTORY 30  // 最多保存 30 条历史记录
 
-char g_init_path[128] = "./desktop.elf";
+char g_init_path[128] = "/sbin/init";
 static bool network_dhcp;
+static int requested_drive = -1;
 
 /* UEFI GOP memory is directly addressable before the kernel enables paging.
  * Start the text console here so a machine without a serial port can show
@@ -120,6 +125,9 @@ static void parse_init_cmdline(uint32_t mb_info_addr) {
      * echo it to the screen, even during the boot phase. */
     for (const char *p = cmdline; *p; p++) {
         int at_start = (p == cmdline || p[-1] == ' ' || p[-1] == '\t');
+        if (at_start && !strncmp(p, "root=/dev/sd", 12) && (p[12] == 'a' || p[12] == 'b') &&
+            (!p[13] || p[13] == ' ' || p[13] == '\t' || p[13] == '\r' || p[13] == '\n'))
+            requested_drive = p[12] - 'a';
         if (at_start && !strncmp(p, "net=dhcp", 8) &&
             (!p[8] || p[8] == ' ' || p[8] == '\t' || p[8] == '\r' || p[8] == '\n'))
             network_dhcp = true;
@@ -333,6 +341,40 @@ uint32_t c_syscall_handler(struct syscall_regs *regs) {
                                               sizeof(struct mouse_event), true))
             regs->eax = wm_event((struct mouse_event *)regs->ebx, regs->ecx != 0);
         break;
+    case SYS_INITCTL: {
+        if (!current_task) { regs->eax = -EACCES; break; }
+        if (regs->ebx == INIT_POST) {
+            if (!paging_user_buffer(current_task->page_directory, regs->ecx,
+                                    sizeof(struct init_request), false)) { regs->eax=-EFAULT; break; }
+            regs->eax = init_post((void *)regs->ecx);
+            break;
+        }
+        if (current_task->pid != 1) { regs->eax = -EACCES; break; }
+        regs->eax = 0;
+        if (regs->ebx == INIT_REGISTER) { native_init_active = init_registered = 1; break; }
+        if (regs->ebx == INIT_WAIT) {
+            if (regs->ecx) {
+                if (!paging_user_buffer(current_task->page_directory, regs->ecx,
+                                        sizeof(struct init_request), true)) { regs->eax=-EFAULT; break; }
+                if (init_take((void *)regs->ecx)) { regs->eax=1; break; }
+            }
+            current_task->init_deadline = init_clock + 10;
+            current_task->state = TASK_INIT_WAIT;
+            return do_schedule();
+        }
+        if (regs->ebx == INIT_TREE || regs->ebx == INIT_BROADCAST) {
+            if (regs->edx != 9 && regs->edx != 15) { regs->eax=-EINVAL; break; }
+            for (int i=0; i<MAX_TASKS; i++) {
+                task_t *s = &tasks[i];
+                if (s->state == TASK_UNUSED || s->state == TASK_ZOMBIE || s->pid == 1) continue;
+                if (regs->ebx == INIT_TREE && s->init_owner != regs->ecx) continue;
+                do_kill(s->pid, regs->edx);
+            }
+            break;
+        }
+        regs->eax = -EINVAL;
+        break;
+    }
     case SYS_POWER:
         /* No user IDs yet. Reserve power control for init. Orphans also
          * have a parent PID of zero, so test the task's own PID. */
@@ -391,6 +433,9 @@ uint32_t c_syscall_handler(struct syscall_regs *regs) {
                 regs->eax = written < 0 && current_task->linux32.active ? -EIO : written;
                 break;
             }
+    case SYS_TTY_MOVE:
+        regs->eax = vga_move_cursor(regs->ebx, regs->ecx);
+        break;
     case SYS_CLEAR: {
               clear_screen();
               regs->eax = 0;
@@ -720,6 +765,23 @@ case SYS_MOUSE_READ: {
         regs->eax = (uint32_t)do_access(pathname, mode);
         break;
       }
+      case SYS_SYNC:
+        regs->eax = buffer_sync() ? 0 : -EIO;
+        break;
+      case SYS_UNLINK:
+      case SYS_RMDIR:
+      case SYS_RENAME:
+      case SYS_TOUCH: {
+        const char *path = (const char *)regs->ebx;
+        const char *dest = (const char *)regs->ecx;
+        if (!current_task || paging_user_strlen(current_task->page_directory, path, 4096) < 0 ||
+            (syscall_num == SYS_RENAME && paging_user_strlen(current_task->page_directory, dest, 4096) < 0))
+            regs->eax = -EFAULT;
+        else if (syscall_num == SYS_RENAME) regs->eax = do_rename(path, dest);
+        else if (syscall_num == SYS_TOUCH) regs->eax = do_touch(path, regs->ecx != 0);
+        else regs->eax = do_remove(path, syscall_num == SYS_RMDIR);
+        break;
+      }
       case SYS_MKDIR: {
         const char *path = (const char *)regs->ebx;
         regs->eax = (uint32_t)do_mkdir(path);
@@ -845,7 +907,11 @@ case SYS_MOUSE_READ: {
 
 uint32_t timer_c_handler(uint32_t esp)
 {
-    xhci_tick(10); /* PIT channel 0 runs at 100 Hz. */
+    init_clock++;
+    for (int i=0; i<MAX_TASKS; i++)
+        if (tasks[i].state == TASK_INIT_WAIT &&
+            (int)(init_clock-tasks[i].init_deadline) >= 0) tasks[i].state=TASK_READY;
+    usb_tick(10); /* PIT channel 0 runs at 100 Hz. */
     procfs_tick(10);
     net_tick();
     serial_poll();
@@ -1091,6 +1157,32 @@ void run_user_program_at(uint32_t entry_point) {
   asm_switch_to_user(entry_point, user_stack_top);
 }
 
+/* Old boot media and kernel-shell commands used /name.elf, ./name.elf,
+ * /init or a Linux executable in /. Always prefer a real file at that path.
+ * Leave ordinary VFS lookups, including execve, exact. */
+static uint32_t legacy_program(const char *path, char *resolved) {
+  const char *name = path;
+  if (*name == '/') name++;
+  else if (!strncmp(name, "./", 2)) name += 2;
+  int len = strlen(name);
+  if (!len || len > VFS_NAME_MAX || strchr(name, '/')) return 0;
+  if (len > 4 && !strcmp(name + len - 4, ".elf")) {
+    const char *dirs[] = {"/bin/", "/usr/bin/", "/sbin/"};
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
+      strcpy(resolved, dirs[i]);
+      strncat(resolved, name, len - 4);
+      uint32_t ino = resolve_path(resolved);
+      if (ino) return ino;
+    }
+  }
+  if (!strcmp(name, "init")) strcpy(resolved, "/sbin/init");
+  else {
+    strcpy(resolved, "/usr/local/bin/");
+    strcpy(resolved + strlen(resolved), name);
+  }
+  return resolve_path(resolved);
+}
+
 bool run_user_program_from_file(const char *filepath) {
   dbg_msg("user", "loading program from file");
 
@@ -1102,7 +1194,9 @@ bool run_user_program_from_file(const char *filepath) {
   }
 
   uint32_t inode_num = resolve_path(filepath);
-  
+  char resolved[SHELL_CWD_PATH_MAX];
+  if (!inode_num && (inode_num = legacy_program(filepath, resolved))) filepath = resolved;
+
   if (inode_num == 0) {
     dbg_msg("user", "file not found");
     vga_set_color(COLOR_WHITE, COLOR_RED);
@@ -1469,17 +1563,13 @@ void kmain(uint32_t mb_magic, uint32_t mb_info_addr) {
   /* Route drives 0/1 through AHCI when a SATA controller is present.
    * Must run after memory_init() (PCI enumeration kmallocs) and before
    * the ext2 probe below. */
-  if (!disk_boot_module_init(mb_magic, mb_info_addr)) {
-      if (!ata_init()) dbg_msg("ata", "no legacy ATA device");
-      disk_ahci_init();
+  if (!disk_boot_module_init(mb_magic, mb_info_addr) || requested_drive >= 0) {
+      if (!disk_ahci_init() && !ata_init()) dbg_msg("ata", "no legacy ATA device");
   }
 
-  probe_ext2_partition();
-  disk_read(ext2_start_lba + 2, sb_buffer, 2);
-  dbg_msg("fs", "superblock read complete");
   struct ext2_superblock *sb = (struct ext2_superblock *)sb_buffer;
 
-  if (sb->s_magic == 0xEF53) {
+  if (probe_ext2_partition(requested_drive, sb)) {
     dbg_msg("fs", "ext2 magic ok");
     fs_init((struct ext2_superblock *)sb_buffer);
     dbg_kv("fs", "superblock_block_size", 1024 << sb->s_log_block_size);
@@ -1526,7 +1616,7 @@ void kmain(uint32_t mb_magic, uint32_t mb_info_addr) {
 
   keyboard_init();
   mouse_init();
-  xhci_init();
+  usb_init();
   net_init(network_dhcp);
 
   dbg_msg("boot", "interrupts enabled");
@@ -1534,8 +1624,7 @@ void kmain(uint32_t mb_magic, uint32_t mb_info_addr) {
   /* Boot complete: clear the screen and stop echoing kernel logs to it.
    * Everything stays in the ring buffer for dmesg. */
   boot_clear_log();
-  extern void auto_enter_user_mode(void);
-  auto_enter_user_mode();
+  auto_enter_user_mode(requested_drive >= 0 && (!g_sb || g_root_drive != (uint32_t)requested_drive));
 
   while (1);
 }

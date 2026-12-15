@@ -43,6 +43,9 @@ bool e1000_init(uint8_t mac[6]) {
     struct pci_device *dev = pci_find_device(0x8086, 0x100e);
     if (!dev || dev->class_code != PCI_CLASS_NETWORK) return false;
     uint32_t bar = dev->bar[0], base = bar & ~15u;
+#ifdef AG_NATIVE64
+    if ((bar & 7) || base < (64u << 20) || !paging_map_mmio64(base, 0x6000)) return false;
+#else
     if ((bar & 7) || base < LINUX_LIMIT || (base & 0x1ffff)) return false;
     for (unsigned offset = 0; offset < 0x6000; offset += 4096) {
         uint32_t addr = base + offset;
@@ -50,8 +53,9 @@ bool e1000_init(uint8_t mac[6]) {
         if (page_get_phys(kernel_pd, addr) != addr) return false;
     }
     paging_switch_directory(kernel_pd);
+#endif
     pci_enable_device(dev);
-    regs = (volatile uint32_t *)base;
+    regs = (volatile uint32_t *)(uintptr_t)base;
     if (rd(STATUS) == UINT32_MAX) return false;
     wr(IMC, UINT32_MAX);
     wr(RCTL, 0);
@@ -67,15 +71,15 @@ bool e1000_init(uint8_t mac[6]) {
     memcpy(mac + 4, &hi, 2);
     wr(RAH, (hi & 0xffff) | (1u << 31));
     wr(CTRL, rd(CTRL) | (1u << 6)); /* set link up */
-    for (unsigned i = 0; i < RX_COUNT; i++) rx[i].buffer = (uint32_t)rx_data[i];
+    for (unsigned i = 0; i < RX_COUNT; i++) rx[i].buffer = (uint32_t)(uintptr_t)rx_data[i];
     for (unsigned i = 0; i < TX_COUNT; i++) {
-        tx[i].buffer = (uint32_t)tx_data[i];
+        tx[i].buffer = (uint32_t)(uintptr_t)tx_data[i];
         tx[i].status = 1;
     }
     barrier();
-    wr(RDBAL, (uint32_t)rx); wr(RDBAH, 0); wr(RDLEN, sizeof(rx));
+    wr(RDBAL, (uint32_t)(uintptr_t)rx); wr(RDBAH, 0); wr(RDLEN, sizeof(rx));
     wr(RDH, 0); wr(RDT, RX_COUNT - 1);
-    wr(TDBAL, (uint32_t)tx); wr(TDBAH, 0); wr(TDLEN, sizeof(tx));
+    wr(TDBAL, (uint32_t)(uintptr_t)tx); wr(TDBAH, 0); wr(TDLEN, sizeof(tx));
     wr(TDH, 0); wr(TDT, 0);
     wr(TIPG, 10 | (8 << 10) | (6 << 20));
     wr(TCTL, 2 | 8 | (15 << 4) | (64 << 12)); /* EN, pad short packets, CT, COLD */

@@ -35,7 +35,8 @@ struct rtc_time rtc_get_time(void)
     uint8_t status_b = rtc_read(RTC_STATUS_B);
     int bcd = !(status_b & (1u << 2));
 
-    while (rtc_read(RTC_STATUS_A) & RTC_STATUS_A_UIP) { }
+    for (unsigned i = 0; rtc_read(RTC_STATUS_A) & RTC_STATUS_A_UIP; i++)
+        if (i >= 100000) return (struct rtc_time){0};
 
     t.second = rtc_read(RTC_SECOND);
     t.minute = rtc_read(RTC_MINUTE);
@@ -45,6 +46,8 @@ struct rtc_time rtc_get_time(void)
     t.year = rtc_read(RTC_YEAR);
     t.century = rtc_read(0x32);
 
+    bool pm = t.hour & 0x80;
+    t.hour &= 0x7f;
     if (bcd) {
         t.second = bcd_to_bin(t.second);
         t.minute = bcd_to_bin(t.minute);
@@ -55,7 +58,8 @@ struct rtc_time rtc_get_time(void)
         if (t.century) t.century = bcd_to_bin(t.century);
     }
 
-    if (t.century) {
+    if (!(status_b & 2)) t.hour = t.hour % 12 + (pm ? 12 : 0);
+    if (t.century == 19 || t.century == 20 || t.century == 21) {
         t.year += t.century * 100;
     } else if (t.year < 70) {
         t.year += 2000;
@@ -69,19 +73,16 @@ struct rtc_time rtc_get_time(void)
 uint32_t rtc_get_epoch(void)
 {
     struct rtc_time t = rtc_get_time();
-    uint32_t epoch = 0;
-
-    int y = t.year - 1970;
-    int leap_days = y / 4 - y / 100 + y / 400;
-    epoch = (y * 365 + leap_days) * 86400;
-
+    if (t.year < 1970 || t.year > 2105 || !t.month || t.month > 12 ||
+        !t.day || t.day > 31 || t.hour > 23 || t.minute > 59 || t.second > 59) return 0;
     static const int mdays[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-    epoch += mdays[t.month - 1];
-    if (t.month > 2 && ((t.year % 4 == 0 && t.year % 100 != 0) || (t.year % 400 == 0))) {
-        epoch += 86400;
+    unsigned days = mdays[t.month - 1] + t.day - 1;
+    for (int year = 1970; year <= t.year; year++) {
+        if (year < t.year) days += 365;
+        if ((year < t.year || t.month > 2) && year % 4 == 0 &&
+            (year % 100 != 0 || year % 400 == 0)) days++;
     }
-
-    epoch += (t.day - 1) * 86400;
+    uint32_t epoch = days * 86400u;
     epoch += t.hour * 3600;
     epoch += t.minute * 60;
     epoch += t.second;

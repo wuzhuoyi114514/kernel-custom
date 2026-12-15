@@ -19,16 +19,16 @@ int main(int argc, char **argv, char **envp) {
     if (si_readfile("/proc/version", version, sizeof(version)) < 0) {
         si_put(2, "uname: cannot read /proc/version\n"); return 1;
     }
-    char *fields[4];
+    char *fields[3];
     char *p = version;
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 3; i++) {
         while (*p == ' ') p++;
         if (!*p || *p == '\n') goto invalid;
         fields[i] = p;
         while (*p && *p != ' ' && *p != '\n') p++;
         if (*p) *p++ = '\0';
     }
-    const char *values[3] = { fields[0], fields[2], fields[3] };
+    const char *values[3] = { fields[0], fields[1], fields[2] };
     unsigned emitted = 0;
     for (unsigned i = 0; i < 3; i++) {
         if (!(selected & (1u << i))) continue;

@@ -250,6 +250,7 @@ typedef struct {
     uint8_t  color_info[6];
     /* Private MB1 extension, present only with flag 31. */
     uint8_t  acpi_rsdp[36];
+    uint32_t ap_start_page; /* flag 30, EFI-reserved SIPI page */
 } multiboot_info_t;
 
 typedef struct {
@@ -806,12 +807,12 @@ static UINTN convert_efi_mmap_to_multiboot(void *efi_map, UINTN efi_map_size,
         copy_bytes(&type, entry, 4);
         copy_bytes(&start, entry + 8, 8);
         copy_bytes(&pages, entry + 24, 8);
-        if (start >= 0x100000000ULL || !pages) continue;
-        uint64_t max_length = 0x100000000ULL - start;
-        uint64_t length = pages > max_length / 0x1000u ? max_length : pages * 0x1000u;
+        if (!pages) continue;
+        if (pages > (~start >> 12)) return 0;
+        uint64_t length = pages << 12;
         if (used + MB_MMAP_ENTRY_SIZE > out_buf_size) return 0;
         uint32_t fields[6] = {
-            MB_MMAP_ENTRY_SIZE - 4, (uint32_t)start, 0,
+            MB_MMAP_ENTRY_SIZE - 4, (uint32_t)start, (uint32_t)(start >> 32),
             (uint32_t)length, (uint32_t)(length >> 32), 2
         };
         if (type == EFI_MEMORY_CONVENTIONAL) fields[5] = 1;
@@ -883,7 +884,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
 
     EFI_BOOT_SERVICES *bs = system_table->BootServices;
     bs->SetWatchdogTimer(0, 0, 0, NULL);
-    console_puts(system_table, L"Antigravity EFI shim\r\n");
+    console_puts(system_table, L"AkaOS EFI shim\r\n");
     console_puts(system_table, L"Loading kernel...\r\n");
 
     void *kernel_image = NULL;
@@ -969,7 +970,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     }
 
     compat_entry_t compat_entry = NULL;
-    if (!kernel_is_64bit) {
+    if (kernel_is_64bit) {
+        /* AP startup needs a reserved, aligned page below 1 MiB. */
+        EFI_PHYSICAL_ADDRESS page = 0x9ffff;
+        status = bs->AllocatePages(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_CODE, 1, &page);
+        if (!EFI_ERROR(status) && page) {
+            mb->ap_start_page = (uint32_t)page;
+            mb->mb_flags |= 1u << 30;
+        }
+    } else {
         status = prepare_compat_trampoline(bs, &compat_entry);
         if (EFI_ERROR(status)) panic(system_table, L"Low trampoline alloc failed\r\n");
     }

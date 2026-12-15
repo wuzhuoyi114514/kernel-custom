@@ -21,6 +21,7 @@
 
 #include <stdint.h>
 
+int vga_move_cursor(unsigned col, unsigned row);
 void vga_update_cursor(void);
 void clear_screen(void);
 void vga_puts(const char* str);

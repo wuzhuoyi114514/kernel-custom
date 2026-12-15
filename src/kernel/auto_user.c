@@ -1,4 +1,5 @@
 #include "vga.h"
+#include "auto_user.h"
 #include "shell_api.h"
 #include "memory.h"
 #include "usb.h"
@@ -21,13 +22,15 @@ static void input_status_hex(uint32_t value) {
   tty_write(text, sizeof(text));
 }
 
-void auto_enter_user_mode() {
+void auto_enter_user_mode(bool disk_unavailable) {
   clear_screen();
+  if (disk_unavailable)
+    input_status_text("Warning: requested disk unavailable. RAM root changes will be lost on reboot.\n");
 
   /* Keep the input result visible on machines without serial logging, even
    * when no keyboard is available to run dmesg from the shell. */
   struct usb_input_status input;
-  xhci_input_status(&input);
+  usb_input_status(&input);
   if (!input.running) {
     const char msg[] = "USB input controller unavailable.\n";
     tty_write(msg, sizeof(msg) - 1);

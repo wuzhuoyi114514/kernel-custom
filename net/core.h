@@ -1,5 +1,5 @@
-#ifndef ANTIGRAVITY_NET_CORE_H
-#define ANTIGRAVITY_NET_CORE_H
+#ifndef AKAOS_NET_CORE_H
+#define AKAOS_NET_CORE_H
 #include "net.h"
 #include <netinet/in.h>
 #include <errno.h>
