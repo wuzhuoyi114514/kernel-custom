@@ -38,9 +38,13 @@ void sockets_address_lost(uint32_t ip) {
     }
 }
 
-static bool in_use(unsigned proto, struct endpoint addr) {
+void net_set_reuse(struct net_socket *s, bool reuse) { s->reuse = reuse; }
+bool net_reuse(const struct net_socket *s) { return s->reuse; }
+
+static bool in_use(unsigned proto, struct endpoint addr, bool reuse) {
     for (unsigned i = 0; i < SOCKETS; i++) {
         struct net_socket *s = &sockets[i];
+        if (reuse && s->proto == IPPROTO_TCP && s->tcp.detached && s->reuse) continue;
         if (s->proto == proto && s->local.port == addr.port &&
             (!s->local.ip || !addr.ip || s->local.ip == addr.ip)) return true;
     }
@@ -54,8 +58,8 @@ int net_bind(struct net_socket *s, struct endpoint local) {
         do {
             local.port = ephemeral++;
             if (!ephemeral) ephemeral = 49152;
-        } while (in_use(s->proto, local)); /* At most SOCKETS ports occupied. */
-    } else if (in_use(s->proto, local)) return -EADDRINUSE;
+        } while (in_use(s->proto, local, false)); /* At most SOCKETS ports occupied. */
+    } else if (in_use(s->proto, local, s->reuse)) return -EADDRINUSE;
     s->local = local;
     return 0;
 }
@@ -95,6 +99,32 @@ int net_error(struct net_socket *s) {
     int error = s->error;
     s->error = 0;
     return error;
+}
+
+int net_type(const struct net_socket *s) {
+    return s->proto == IPPROTO_TCP ? SOCK_STREAM : SOCK_DGRAM;
+}
+
+/* Linux poll bits. A connecting socket becomes writable only after the
+ * handshake, and a listener is readable only for completed connections. */
+unsigned net_ready(const struct net_socket *s) {
+    enum { IN = 1, OUT = 4, ERR = 8, HUP = 16 };
+    unsigned mask = s->error ? ERR : 0;
+    if (s->proto != IPPROTO_TCP) return mask | OUT | (s->queued ? IN : 0);
+    if (s->state == LISTENING) {
+        for (unsigned i = 0; i < SOCKETS; i++) {
+            const struct net_socket *child = &sockets[i];
+            if (child->proto == IPPROTO_TCP && child->tcp.listener == s && child->state == ESTABLISHED)
+                return mask | IN;
+        }
+        return mask;
+    }
+    if (s->state == FAILED || s->state == IDLE) return mask | OUT | HUP;
+    if (s->state != ESTABLISHED) return mask;
+    if (s->queued || s->tcp.eof || s->tcp.shut_read) mask |= IN;
+    if (s->tcp.shut_write || (!s->tcp.flags && s->tcp.window)) mask |= OUT;
+    if ((s->tcp.eof || s->tcp.shut_read) && s->tcp.shut_write) mask |= HUP;
+    return mask;
 }
 
 void datagram_input(unsigned proto, struct endpoint src, struct endpoint dst,

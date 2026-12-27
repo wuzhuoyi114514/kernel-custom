@@ -1,6 +1,7 @@
 /* Small native wl_shm clients. Each application has its own process, cwd,
  * event stream and buffer. The shell uses pipes and runs one command at a time. */
 #include <fcntl.h>
+#include <terminal.h>
 #include <sys/wait.h>
 static const char *app;
 static char **environment;
@@ -30,22 +31,39 @@ static void load_document(const char *path) {
     document[used]=0;caret=used;
     notice=read_only ? "Read only" : "Enter saves  /  notes.txt";
 }
+enum { TERM_COLS=36, TERM_ROWS=13 };
+static uint16_t cells[TERM_ROWS][TERM_COLS];
+static void store_cell(int x,int y,uint16_t cell) {cells[y][x]=cell;}
+static void scroll_terminal(void) {
+    memmove(cells,cells+1,sizeof(cells)-sizeof(cells[0]));
+    memset(cells[TERM_ROWS-1],0,sizeof(cells[0]));
+}
+static struct terminal terminal={.cols=TERM_COLS,.rows=TERM_ROWS,.fg=15,
+                                 .draw=store_cell,.scroll=scroll_terminal};
+static void append(const char *buf,int len) {
+    for (int i=0;i<len;i++) vt_byte(&terminal,buf[i]);
+}
+static void draw_terminal(void) {
+    static const unsigned colors[]={
+        0x142539,0x558bd6,0x40bd8d,0x49b3c9,0xe76769,0xb488ce,0xe6b766,0xc2cedc,
+        0x70869b,0x80baff,0x70e0a7,0x69e7e7,0xff9085,0xe5acff,0xffde8b,0xddeaf2
+    };
+    for (int row=0;row<TERM_ROWS;row++) for (int col=0;col<TERM_COLS;col++) {
+        uint16_t cell=cells[row][col];
+        int x=14+col*8,y=13+row*11;
+        if (cell>>12) fill(x,y,8,11,colors[cell>>12]);
+        if ((cell&255)>32) text(x,y,(char[]){(char)cell,0},1,colors[(cell>>8)&15]);
+    }
+}
 static void open_app(char *name,char **envp) {
     if (strcmp(name,"Notes") && strcmp(name,"Files") && strcmp(name,"Terminal")) return;
     app=name;environment=envp;
     if (is_app("Notes")) load_document("notes.txt");
     if (is_app("Files")) list_directory();
     if (is_app("Terminal")) {
-        strcpy(document,"AkaOS shell\nRun a command and press Enter.\n");
-        used=strlen(document);
+        const char welcome[]="AkaOS shell\nRun a command and press Enter.\n";
+        append(welcome,sizeof(welcome)-1);
     }
-}
-static void append(const char *buf,int len) {
-    for (int i=0;i<len;i++) {
-        if (used>=4095) {memmove(document,document+1024,used-1024);used-=1024;}
-        if (buf[i]) document[used++]=buf[i];
-    }
-    document[used]=0;
 }
 static void execute(void) {
     int pipefd[2];
@@ -61,6 +79,8 @@ static void execute(void) {
         sys_execve("/bin/sh",args,environment);sys_exit(1);
     }
     sys_close(pipefd[1]);
+    terminal.state=VT_TEXT;terminal.continuations=0;terminal.fg=15;terminal.bg=0;
+    terminal.bold=terminal.reverse=false;
     append("$ ",2);append(command_line,caret);append("\n",1);
     char buf[256];int n;
     while ((n=sys_read(pipefd[0],buf,sizeof(buf)))>0) append(buf,n);
@@ -148,7 +168,7 @@ static void paint_app(void) {
     needs_frame=false;
     if (is_app("Terminal")) {
         fill(0,0,WIDTH,HEIGHT,0x142539);
-        draw_lines(14,13,0xddeaf2,false,false);
+        draw_terminal();
         fill(0,163,WIDTH,37,0x20374b);
         text(14,177,"$",1,0x69e7c7);
         text(30,177,command_line+(caret>33?caret-33:0),1,0xffffff);

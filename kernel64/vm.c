@@ -1,5 +1,6 @@
 #include "files.h"
 #include <ext2.h>
+#include <fs_runtime.h>
 #include "linux64.h"
 #include <sys/mman.h>
 
@@ -8,6 +9,7 @@
 #define U 4UL
 #define COW 512UL
 #define SHARED_PAGE 1024UL
+#define MMIO_PAGE 2048UL
 #define NX (1UL << 63)
 #define ADDR 0x000ffffffffff000UL
 #define RW (PROT_READ | PROT_WRITE)
@@ -32,6 +34,8 @@ struct area {
     /* File data spans [start, end). Keep its origin across VMA splits. */
     uintptr_t start, end, offset;
     unsigned ino;
+    bool disk_shared, allow_write, sealed_shared;
+    struct file *device; /* MMIO lease, retained across close until munmap */
 };
 struct mm {
     uint64_t *root;
@@ -108,7 +112,7 @@ static void destroy(uint64_t *table, unsigned level) {
         if (table[i] && (level == 1 || (table[i] & U))) {
             if (level > 1)
                 destroy(PHYS(table[i]), level - 1);
-            else
+            else if (!(table[i] & MMIO_PAGE))
                 page_put(data_page(table[i]));
         }
     page_put(table);
@@ -116,9 +120,11 @@ static void destroy(uint64_t *table, unsigned level) {
 void vm_free(struct mm *m) {
     if (!m) return;
     destroy(m->root, 4);
+    flush_mappings(0, true);
     while (m->areas) {
         struct area *v = m->areas;
         m->areas = v->next;
+        drop(v->device);
         kfree(v);
     }
     kfree(m);
@@ -132,6 +138,7 @@ static bool clone_entries(uint64_t *dst, uint64_t *src, unsigned level) {
                 dst[i] = (uintptr_t)table | P | W | U;
                 if (!clone_entries(table, PHYS(src[i]), level - 1)) return false;
             } else {
+                if (src[i] & MMIO_PAGE) continue;
                 if ((src[i] & W) && !(src[i] & SHARED_PAGE)) src[i] = (src[i] & ~W) | COW;
                 page_ref(data_page(src[i]));
                 dst[i] = src[i];
@@ -145,6 +152,7 @@ struct mm *vm_clone(struct mm *src) {
     m->brk = src->brk;
     struct area **tail = &m->areas;
     for (struct area *v = src->areas; v; v = v->next) {
+        if (v->device) continue; /* Device mappings are never inherited. */
         *tail = kmalloc(sizeof(*v));
         if (!*tail) goto fail;
         **tail = *v;
@@ -167,7 +175,7 @@ static void *resolve(struct mm *m, uintptr_t va, bool write, bool exec) {
     if (!(prot & PROT_READ) || (write && !(prot & PROT_WRITE)) || (exec && !(prot & PROT_EXEC)))
         return NULL;
     uint64_t *pte = walk(m, va, true);
-    if (!pte) return NULL;
+    if (!pte || (*pte & MMIO_PAGE)) return NULL; /* No syscall copy through MMIO. */
     if (!*pte) {
         void *page = alloc_user_page();
         if (!page) return NULL;
@@ -246,9 +254,9 @@ static void release_detached(uint64_t *table, unsigned shift, uintptr_t lo, uint
     for (unsigned i = first; i <= last; i++) {
         if (!table[i]) continue;
         if (!(table[i] & P)) {
-            if (shift == 12)
-                page_put(data_page(table[i]));
-            else
+            if (shift == 12) {
+                if (!(table[i] & MMIO_PAGE)) page_put(data_page(table[i]));
+            } else
                 destroy(PHYS(table[i]), (shift - 12) / 9);
             table[i] = 0;
         } else if (shift > 12) {
@@ -296,6 +304,14 @@ uintptr_t vm_stack(struct mm *m) {
 void vm_unstack(struct mm *m, uintptr_t top) {
     if (remove_area(m, top - STACK_SIZE, top)) panic64("missing stack");
 }
+static uintptr_t mapping_gap(struct mm *m, size_t size) {
+    uintptr_t lo = MAP_BASE;
+    for (struct area *v = m->areas; v; v = v->next) {
+        if (v->lo >= lo + size) break;
+        if (v->hi > lo) lo = v->hi;
+    }
+    return lo;
+}
 long vm_call(struct task *t) {
     struct mm *m = t->proc->mm;
     uintptr_t arg = t->regs.rbx;
@@ -326,11 +342,7 @@ long vm_call(struct task *t) {
         (a.prot != PROT_READ && a.prot != RW))
         return -1;
     size_t size = UP((uint64_t)a.length);
-    uintptr_t lo = MAP_BASE;
-    for (struct area *v = m->areas; v; v = v->next) {
-        if (v->lo >= lo + size) break;
-        if (v->hi > lo) lo = v->hi;
-    }
+    uintptr_t lo = mapping_gap(m, size);
     if (lo > MAP_END - size || !reserve(m, lo, lo + size, a.prot)) return -1;
     if (shared) {
         for (unsigned i = 0; i < size; i += PAGE) {
@@ -360,7 +372,8 @@ struct segment {
 struct image_info {
     uintptr_t entry, phdr, phnum, base, start;
     char interp[PATH_LEN];
-    bool linux_abi;
+    bool linux_abi, secure;
+    unsigned uid, gid;
 };
 static bool image(struct process *p, struct mm *m, vfs_node_t *node, struct image_info *info, bool linker) {
     struct elf_header h;
@@ -473,10 +486,10 @@ static uintptr_t arguments(struct process *p, struct mm *m, struct mm *old, cons
         uintptr_t aux[] = {3,  info->phdr,  4,  sizeof(struct segment),
                            5,  info->phnum, 6,  PAGE,
                            7,  info->base,  8,  0,
-                           9,  info->entry, 11, p->uid,
-                           12, p->uid,      13, p->gid,
-                           14, p->gid,           17, HZ,
-                           23, 0,           25, sp,
+                           9,  info->entry, 11, p->ruid,
+                           12, info->uid,  13, p->rgid,
+                           14, info->gid,       17, HZ,
+                           23, info->secure, 25, sp,
                            31, filename,    0,  0};
         memcpy(words + count, aux, sizeof(aux));
         count += COUNT(aux);
@@ -495,7 +508,14 @@ int load_image(struct task *t, const char *path, uintptr_t argv, uintptr_t envp)
     if (!m) return -ENOMEM;
     uintptr_t sp;
     struct image_info info = {0};
-    if (!image(p, m, &node, &info, false) || !(sp = arguments(p, m, p->mm, path, argv, envp, &info))) {
+    if (!image(p, m, &node, &info, false)) {
+        vm_free(m);
+        return -ENOEXEC;
+    }
+    info.uid = !p->no_new_privs && (node.mode & 04000) ? node.uid : p->uid;
+    info.gid = !p->no_new_privs && (node.mode & 02010) == 02010 ? node.gid : p->gid;
+    info.secure = info.uid != p->ruid || info.gid != p->rgid;
+    if (!(sp = arguments(p, m, p->mm, path, argv, envp, &info))) {
         vm_free(m);
         return -ENOEXEC;
     }
@@ -507,6 +527,8 @@ int load_image(struct task *t, const char *path, uintptr_t argv, uintptr_t envp)
     }
     file_exec(p);
     p->linux_abi = info.linux_abi;
+    p->uid = p->suid = info.uid;
+    p->gid = p->sgid = info.gid;
     t->fs_base = t->clear_tid = t->set_tid = t->robust = 0;
     t->altstack = (struct sig_stack){0};
     for (unsigned i = 0; i < 64; i++)
@@ -525,6 +547,7 @@ static bool split_at(struct mm *m, uintptr_t pos) {
         struct area *right = kmalloc(sizeof(*right));
         if (!right) return false;
         *right = *v;
+        if (right->device) right->device->refs++;
         right->lo = pos;
         v->next = right;
         v->hi = pos;
@@ -536,8 +559,13 @@ static int change_mapping(struct mm *m, uintptr_t lo, uintptr_t hi, int prot) {
     if (!window(lo, hi) || lo % PAGE) return -EINVAL;
     if (prot >= 0) {
         uintptr_t at = lo;
-        for (struct area *v = m->areas; v && v->lo <= at; v = v->next)
-            if (v->hi > at) at = v->hi;
+        for (struct area *v = m->areas; v && v->lo <= at && at < hi; v = v->next) {
+            if (v->hi <= at) continue;
+            if (v->device) return -EACCES;
+            if (v->disk_shared && (prot & PROT_WRITE) && !v->allow_write) return -EACCES;
+            if (v->sealed_shared && (prot & PROT_WRITE)) return -EACCES;
+            at = v->hi;
+        }
         if (at < hi) return -ENOMEM;
     }
     if (!split_at(m, lo) || !split_at(m, hi)) return -ENOMEM;
@@ -547,6 +575,7 @@ static int change_mapping(struct mm *m, uintptr_t lo, uintptr_t hi, int prot) {
         if (v->lo >= lo) {
             if (prot < 0) {
                 *at = v->next;
+                drop(v->device);
                 kfree(v);
                 continue;
             }
@@ -556,7 +585,7 @@ static int change_mapping(struct mm *m, uintptr_t lo, uintptr_t hi, int prot) {
     }
     if (prot < 0) {
         zap(m, lo, hi);
-        return 0;
+        return flush_mappings(0, true) ? 0 : -EIO;
     }
     for (uintptr_t pos = lo; pos < hi; pos += PAGE) {
         uint64_t *pte = walk(m, pos, false);
@@ -566,7 +595,9 @@ static int change_mapping(struct mm *m, uintptr_t lo, uintptr_t hi, int prot) {
         }
         if (!*pte) continue;
         uint64_t bits = P | (prot ? U : 0) | ((prot & PROT_EXEC) ? 0 : NX);
-        if (prot & PROT_WRITE) bits |= page_refs(data_page(*pte)) > 1 ? COW : W;
+        if (*pte & SHARED_PAGE) bits |= SHARED_PAGE;
+        if (prot & PROT_WRITE)
+            bits |= (*pte & SHARED_PAGE) || page_refs(data_page(*pte)) == 1 ? W : COW;
         *pte = (*pte & ADDR) | bits;
     }
     tlb_flush(m->root);
@@ -585,12 +616,26 @@ long linux_vm(struct task *t) {
     }
     if (n > MAP_END - MAP_BASE || !n) return -EINVAL;
     n = UP(n);
+    if (r->rax == LX_msync) {
+        if (lo % PAGE || !window(lo, lo + n) || (r->rdx & ~7UL) || (r->rdx & 5) == 5)
+            return -EINVAL;
+        uintptr_t at = lo;
+        for (struct area *v = m->areas; v && v->lo <= at && at < lo + n; v = v->next) {
+            if (v->hi <= at) continue;
+            if (v->disk_shared && !flush_mappings(v->ino, false)) return -EIO;
+            at = v->hi;
+        }
+        if (at < lo + n) return -ENOMEM;
+        return !(r->rdx & 4) || buffer_sync() ? 0 : -EIO;
+    }
     if (r->rax == LX_munmap) return change_mapping(m, lo, lo + n, -1);
     if (r->rax == LX_madvise) {
         if (!window(lo, lo + n) || lo % PAGE) return -EINVAL;
-        if (r->rdx == 4)
+        if (r->rdx == 4) {
+            for (struct area *v = m->areas; v && v->lo < lo + n; v = v->next)
+                if (v->device && v->hi > lo) return -EINVAL;
             zap(m, lo, lo + n); /* MADV_DONTNEED */
-        else if (r->rdx > 3 && r->rdx != 14 && r->rdx != 15)
+        } else if (r->rdx > 3 && r->rdx != 14 && r->rdx != 15)
             return -EINVAL;
         return 0;
     }
@@ -600,21 +645,74 @@ long linux_vm(struct task *t) {
     if (r->rax == LX_mprotect) return change_mapping(m, lo, lo + n, prot);
     unsigned flags = r->r10;
     bool fixed = flags & (0x10 | 0x100000), anon = flags & 0x20;
-    if ((flags & 3) != 2 && !((flags & 3) == 1 && !anon && !(prot & PROT_WRITE)))
-        return -EOPNOTSUPP;
+    struct file *shared = !anon && r->r8 < MAX_FD ? t->proc->files[r->r8] : NULL;
+    if (shared && shared->kind == USER_PCI) {
+        if (t->proc->uid || flags != MAP_SHARED || (prot != PROT_READ && prot != RW))
+            return -EACCES;
+        long base = user_pci_window(shared, r->r9, n, prot & PROT_WRITE);
+        if (base < 0) return base;
+        lo = mapping_gap(m, n);
+        if (lo > MAP_END - n) return -ENOMEM;
+        struct area *v = reserve(m, lo, lo + n, prot);
+        if (!v) return -ENOMEM;
+        v->device = shared;
+        shared->refs++;
+        for (uintptr_t pos = 0; pos < n; pos += PAGE) {
+            uint64_t *pte = walk(m, lo + pos, true);
+            if (!pte) {
+                change_mapping(m, lo, lo + n, -1);
+                return -ENOMEM;
+            }
+            *pte = (base + pos) | P | U | NX | MMIO_PAGE | PAGE_PCD | PAGE_PWT |
+                   (prot & PROT_WRITE ? W : 0);
+        }
+        return lo;
+    }
+    if (shared && shared->kind == SHARED) {
+        bool writable_shared = (flags & 3) == MAP_SHARED;
+        if ((flags & 3) != MAP_PRIVATE && !writable_shared) return -EINVAL;
+        if (prot & PROT_EXEC) return -EACCES;
+        if (writable_shared && (prot & PROT_WRITE) && (shared->seals & 8)) return -EPERM;
+        if (r->r9 % PAGE || r->r9 >= shared->node.size ||
+            r->rsi > shared->node.size - r->r9) return -EINVAL;
+        if (!fixed) lo = mapping_gap(m, n);
+        if (lo < MAP_BASE || lo > MAP_END - n || lo % PAGE) return -ENOMEM;
+        if (fixed && !(flags & 0x100000)) {
+            int err = change_mapping(m, lo, lo + n, -1);
+            if (err) return err;
+        }
+        struct area *v = reserve(m, lo, lo + n, prot);
+        if (!v) return fixed ? -EEXIST : -ENOMEM;
+        v->sealed_shared = writable_shared && (shared->seals & 8);
+        for (uintptr_t pos = 0; pos < n; pos += PAGE) {
+            uint64_t *pte = walk(m, lo + pos, true);
+            if (!pte) { change_mapping(m, lo, lo + n, -1); return -ENOMEM; }
+            void *page = shared->pages[(r->r9 + pos) / PAGE];
+            page_ref(page);
+            *pte = page_address(page) | P | (prot ? U : 0) | NX |
+                   (writable_shared ? SHARED_PAGE : 0) |
+                   (prot & PROT_WRITE ? (writable_shared ? W : COW) : 0);
+        }
+        return lo;
+    }
+    bool disk_shared = (flags & 3) == MAP_SHARED && !anon;
+    if ((flags & 3) != MAP_PRIVATE && !disk_shared) return -EOPNOTSUPP;
     vfs_node_t node = {0};
     if (!anon) {
         int err = file_mapping(t->proc, r->r8, &node);
         if (err) return err;
         if (r->r9 % PAGE || r->r9 > UINT32_MAX) return -EINVAL;
-    }
-    if (!fixed) {
-        lo = MAP_BASE;
-        for (struct area *v = m->areas; v; v = v->next) {
-            if (v->lo >= lo + n) break;
-            if (v->hi > lo) lo = v->hi;
+        if (disk_shared) {
+            if (!shared || r->r9 >= node.size || n > UP((uintptr_t)node.size - r->r9))
+                return -EINVAL;
+            if (n > 16 * 1024 * 1024UL) return -ENOMEM;
+            if (prot & PROT_WRITE) {
+                if ((shared->flags & 3) != O_RDWR) return -EACCES;
+                if (!clear_setid(t->proc, &node)) return -EIO;
+            }
         }
     }
+    if (!fixed) lo = mapping_gap(m, n);
     if (lo < MAP_BASE || lo > MAP_END - n || lo % PAGE) return -ENOMEM;
     if (fixed && !(flags & 0x100000)) {
         int err = change_mapping(m, lo, lo + n, -1);
@@ -627,6 +725,17 @@ long linux_vm(struct task *t) {
         v->offset = r->r9;
         v->start = lo;
         v->end = lo + (node.size > r->r9 ? MIN(n, node.size - r->r9) : 0);
+        if (disk_shared) {
+            v->disk_shared = true;
+            v->allow_write = !!(prot & PROT_WRITE);
+            for (uintptr_t pos = 0; pos < n; pos += PAGE) {
+                uint64_t *pte = walk(m, lo + pos, true);
+                void *page = pte ? map_disk_page(&node, r->r9 + pos, v->allow_write) : NULL;
+                if (!page) { change_mapping(m, lo, lo + n, -1); return -ENOMEM; }
+                *pte = page_address(page) | SHARED_PAGE | P | (prot ? U : 0) |
+                       ((prot & PROT_EXEC) ? 0 : NX) | (v->allow_write ? W : 0);
+            }
+        }
     }
     return lo;
 }

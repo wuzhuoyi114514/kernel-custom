@@ -4,6 +4,7 @@
 import argparse
 import fcntl
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -156,6 +157,19 @@ def install(args):
         os.replace(image, args.image)
 
 
+def set_image_owners(image, tree, extra_commands=()):
+    """Replace the host IDs inherited by mkfs -d before publishing the image."""
+    commands = []
+    for path in tree.rglob("*"):
+        name = path.relative_to(tree)
+        # Linux runtime names may exceed the native program name limit.
+        if any(ch in str(name) for ch in '"\r\n'):
+            raise ValueError(f"unsupported debugfs path: {name!r}")
+        commands.extend([f'sif "/{name}" uid 0', f'sif "/{name}" gid 0'])
+    commands.extend(extra_commands)
+    debugfs(image, commands)
+
+
 def rootfs(args):
     check_output(args.output)
     with tempfile.TemporaryDirectory(prefix="rootfs-", dir=args.output.parent) as tmp:
@@ -172,19 +186,14 @@ def rootfs(args):
         run("mkfs.ext2", "-q", "-F", "-b", "1024", "-I", "128", "-m", "0",
             "-O", "none,filetype,sparse_super,large_file", "-L", "AKAOS",
             "-d", tree, image)
-        # mkfs -d otherwise inherits the build user's numeric uid and gid.
-        commands = []
-        for path in tree.rglob("*"):
-            name = path.relative_to(tree)
-            commands.extend([f'sif "/{name}" uid 0', f'sif "/{name}" gid 0'])
-        debugfs(image, commands)
+        set_image_owners(image, tree)
         os.replace(image, args.output)
 
 
-def boot_entries(image):
+def boot_entries(image, directories=()):
     """Inspect only the directories needed by the init upgrade, without writes."""
     entries = {}
-    for directory in ("", "bin", "sbin", "etc", "usr", "usr/bin", "run"):
+    for directory in dict.fromkeys(("", "bin", "sbin", "etc", "usr", "usr/bin", "run", *directories)):
         if directory:
             entry = entries.get(directory)
             if entry is None:
@@ -213,10 +222,50 @@ def upgrade_init(seed, output):
         programs = ["sbin/init", "sbin/initctl", "bin/sh"]
         if "usr/bin/login" in source_entries:
             programs.append("usr/bin/login")
+        for name in ("useradd", "userdel", "passwd", "su", "sudo", "groups"):
+            if "usr/bin/" + name in source_entries:
+                programs.append("usr/bin/" + name)
+        directories = []
+        for runtime in ("login", "wayland", "apps", "shells"):
+            manifest_path = f"etc/{runtime}.files"
+            if manifest_path not in source_entries:
+                continue
+            with tempfile.TemporaryDirectory(dir=output.parent) as manifest_dir:
+                manifest = Path(manifest_dir).resolve() / f"{runtime}.files"
+                debugfs(seed, [f'dump /{manifest_path} "{manifest}"'], writable=False)
+                paths = manifest.read_text().splitlines()
+            prefixes = ("usr/bin/", "usr/lib/", "usr/lib64/", "lib/", "lib64/")
+            exact_paths = ()
+            if runtime == "shells":
+                prefixes += ("usr/share/fish/", "usr/share/zsh/", "usr/share/terminfo/")
+                exact_paths = ("bin/bash", "bin/zsh", "bin/fish")
+            elif runtime == "apps":
+                exact_paths = ("usr/share/file/misc/magic.mgc", "usr/share/misc/magic.mgc",
+                               "usr/share/file/magic.mgc", "usr/share/magic.mgc")
+            for path in paths:
+                relative = Path(path)
+                if (not re.fullmatch(r"[A-Za-z0-9_./+\-]+", path) or
+                    relative.is_absolute() or ".." in relative.parts or path != str(relative) or
+                    not (path in exact_paths or path.startswith(prefixes))):
+                    raise ValueError(f"invalid {runtime} runtime path {path!r}")
+                directories.extend(str(parent) for parent in reversed(relative.parents) if str(parent) != ".")
+            programs.extend(paths)
+            programs.append(manifest_path)
+        if directories:
+            source_entries = boot_entries(seed, directories)
+            entries = boot_entries(output, directories)
+        if "etc/wayland.files" in source_entries:
+            for name in ("desktop", "wayland_client", "wltest"):
+                programs.append("usr/bin/" + name)
+        programs = list(dict.fromkeys(programs))
         configs = ["etc/inittab", "etc/rcS", "etc/rc.shutdown"]
+        if "usr/bin/sudo" in source_entries:
+            configs.append("etc/sudoers")
         with tempfile.TemporaryDirectory(prefix="init-upgrade-", dir=output.parent) as tmp:
             tmp = Path(tmp).resolve()
-            changes = []
+            candidates = []
+            seed_dumps = []
+            old_dumps = []
             for index, path in enumerate(programs + configs):
                 if path not in source_entries or not stat.S_ISREG(source_entries[path][0]):
                     raise ValueError(f"init upgrade seed lacks regular file /{path}")
@@ -226,13 +275,23 @@ def upgrade_init(seed, output):
                 if path in configs and old:
                     continue  # Keep local service definitions and hooks.
                 source = tmp / f"new-{index}"
-                debugfs(seed, [f'dump /{path} "{source}"'], writable=False)
-                mode = 0o755 if path in programs else 0o644
-                if old:
+                mode = (stat.S_IMODE(source_entries[path][0]) if path in programs else
+                        0o440 if path == "etc/sudoers" else 0o644)
+                seed_dumps.append(f'dump /{path} "{source}"')
+                previous = None
+                if old == (stat.S_IFREG | mode, 0, 0):
                     previous = tmp / f"old-{index}"
-                    debugfs(output, [f'dump /{path} "{previous}"'], writable=False)
-                    if previous.read_bytes() == source.read_bytes() and old == (stat.S_IFREG | mode, 0, 0):
-                        continue
+                    old_dumps.append(f'dump /{path} "{previous}"')
+                candidates.append((path, source, mode, previous))
+            # A runtime manifest can contain thousands of completion scripts.
+            # Open each image once per batch, then compare the staged files.
+            debugfs(seed, seed_dumps, writable=False)
+            if old_dumps:
+                debugfs(output, old_dumps, writable=False)
+            changes = []
+            for path, source, mode, previous in candidates:
+                if previous is not None and previous.read_bytes() == source.read_bytes():
+                    continue
                 changes.append((path, source, mode))
             if not changes:
                 return
@@ -245,7 +304,7 @@ def upgrade_init(seed, output):
                 os.fchmod(staged.fileno(), stat.S_IMODE(os.fstat(original.fileno()).st_mode))
             run("e2fsck", "-fn", image)
             commands = []
-            for directory in ("bin", "sbin", "etc", "usr", "usr/bin", "run"):
+            for directory in dict.fromkeys(("bin", "sbin", "etc", "usr", "usr/bin", "run", *directories)):
                 if directory not in entries:
                     commands.extend([f"mkdir /{directory}", f"sif /{directory} mode 040755",
                                      f"sif /{directory} uid 0", f"sif /{directory} gid 0"])

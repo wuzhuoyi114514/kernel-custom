@@ -18,10 +18,12 @@
 #define MAX_CPU 16
 #define MAX_TASKS 128
 #define MAX_FD 256
+#define MAX_GROUPS 32
 #define PATH_LEN 256
 #define HZ 100
 #define TIMER 0x40
 #define FLUSH 0x41
+#define USER_MSI 0x42
 #define CALL 0x80
 #define LINUX_CALL 256
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -35,6 +37,8 @@ struct frame {
 _Static_assert(sizeof(struct frame) == 176, "trap frame layout");
 struct mm;
 struct file;
+bool display_active(void);
+bool display_readable(struct file *);
 struct sig_action {
     uintptr_t handler, flags, restorer, mask;
 };
@@ -47,10 +51,14 @@ struct process {
     struct sig_action actions[64];
     bool cloexec[MAX_FD];
     int pgid, sid, exit_signal;
-    unsigned umask, uid, gid;
+    /* uid/gid are the effective IDs used by permission checks. */
+    unsigned umask, uid, gid, ruid, rgid, suid, sgid;
+    unsigned ngroups, groups[MAX_GROUPS];
     int login_session, init_owner;
-    bool linux_abi, exiting;
+    bool linux_abi, exiting, no_new_privs;
     uint64_t alarm;
+    char tty_reply[64];
+    unsigned tty_pending;
     struct file *files[MAX_FD];
     char cwd[PATH_LEN], name[PATH_LEN];
 };
@@ -106,7 +114,10 @@ void print(const char *, ...);
 int format(char *, size_t, const char *, ...);
 _Noreturn void panic64(const char *msg);
 void console_bytes(const char *, unsigned);
+void terminal_bytes(struct process *, const char *, unsigned);
 void poll_input(void);
+void user_pci_init(const struct multiboot_info *);
+void user_pci_interrupt(void);
 void gpu_init(void);
 long gpu_scale(struct task *);
 void audio_init(void);
@@ -123,12 +134,16 @@ long linux_process(struct task *);
 int deliver_signal(struct task *);
 void send_signal(struct task *, int, int);
 void notify_process(int, int, int);
+bool may_signal(const struct process *, const struct process *, int);
 void robust_exit(struct task *);
 long futex_wake(struct task *, uintptr_t, unsigned, unsigned);
 void resume_task(struct task *, long);
 extern struct task *tasks[MAX_TASKS];
 void file_exec(struct process *);
 int file_mapping(struct process *, unsigned, vfs_node_t *);
+bool flush_mappings(unsigned ino, bool unused_only);
+bool in_group(const struct process *, unsigned);
+bool clear_setid(struct process *, vfs_node_t *);
 void random_bytes(void *, size_t);
 uint64_t realtime_ticks(void);
 long timeout_ticks(struct task *, uintptr_t, bool, uint64_t *);

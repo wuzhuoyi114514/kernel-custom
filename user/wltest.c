@@ -67,7 +67,6 @@ static void exercise(void) {
     CHECK(receive(&peer) == 3 && peer.data[0] == 1 && peer.data[2] == 40);
     consume(&peer, 3);
     CHECK(!new_id(&server, 72) && new_id(&server, 40));
-    server.size = 64;
     uint32_t bad[] = {0, 0, 55, 0, 2, 3, 0xfffffffc, XRGB8888};
     CHECK(!create_buffer(&server, bad));
     CHECK(SEND(fd, 1, 1, 72) && !serve(&server));
@@ -75,6 +74,7 @@ static void exercise(void) {
     CHECK(!sys_close(other));
     CHECK(sys_read(fd, req, sizeof(req)) == 0 && sys_write(fd, req, 1) == -EPIPE);
     CHECK(!sys_close(fd));
+    release_pool(&server);
 }
 
 void _start(void) {

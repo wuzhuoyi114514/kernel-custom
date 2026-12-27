@@ -21,19 +21,27 @@ def main():
         temporary = Path(directory)
         # Keep freestanding headers from shadowing host libc. Only debug output
         # and hardware I/O are stubbed; compile the actual production decoders.
-        for header in ("keyboard.h", "mouse.h", "usb.h", "io.h"):
+        for header in ("keyboard.h", "mouse.h", "usb.h", "io.h", "input64.h", "aka_wm.h"):
             shutil.copyfile(REPO / "include" / header, temporary / header)
         (temporary / "debug.h").write_text(
             "#define dbg_msg(scope, message) ((void)0)\n", encoding="utf-8")
         executable = temporary / "test-input"
-        command = [args.cc, "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
-                   "-fno-omit-frame-pointer", "-I", str(temporary),
-                   str(REPO / "tools/test_input.c"),
+        compiler = [args.cc, "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
+                    "-fno-omit-frame-pointer"]
+        if not args.no_sanitize:
+            compiler += ["-fsanitize=address,undefined"]
+        command = [*compiler, "-I", str(temporary), str(REPO / "tools/test_input.c"),
                    str(REPO / "arch/keyboard.c"), str(REPO / "arch/mouse.c"),
                    "-o", str(executable)]
-        if not args.no_sanitize:
-            command += ["-fsanitize=address,undefined"]
         subprocess.run(command, check=True)
+        subprocess.run([str(executable)], check=True)
+        # Build the native queue with kernel headers, then link it to the
+        # same mocked controller and exercise both sides of the grab.
+        obj = temporary / "input.o"
+        flags = ["-DAG_NATIVE64", "-D__KERNEL__", "-ffreestanding", "-I", str(REPO / "include")]
+        subprocess.run([*compiler, *flags, "-c", str(REPO / "kernel64/input.c"),
+                        "-o", str(obj)], check=True)
+        subprocess.run([*command, "-DAG_NATIVE64", str(obj)], check=True)
         subprocess.run([str(executable)], check=True)
 
 

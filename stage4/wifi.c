@@ -93,11 +93,16 @@ static int join(const char *ssid) {
     return result;
 }
 int main(int argc,char **argv) {
-    if (argc<2 || argc>3) {puts("usage: wifi status | join SSID | leave | get HOST");return 2;}
+    if (argc<2 || argc>3) {
+        puts("usage: wifi|wlan status | scan | join SSID | leave | get HOST");
+        return 2;
+    }
     fd=open("/dev/ttyS1",O_RDWR|O_NONBLOCK);
     if(fd<0) {perror("COM2");return 1;}
     int ok=response("AT","OK",0) && response("ATE0","OK",0);
     if (ok && argc==2 && !strcmp(argv[1],"status")) ok=response("AT+CWJAP?","OK",1) && response("AT+CIFSR","OK",1);
+    else if (ok && argc==2 && !strcmp(argv[1],"scan"))
+        ok=response("AT+CWMODE=1","OK",0) && response("AT+CWLAP","OK",1);
     else if (ok && argc==2 && !strcmp(argv[1],"leave")) ok=response("AT+CWQAP","OK",0);
     else if (ok && argc==3 && !strcmp(argv[1],"join")) ok=join(argv[2]);
     else if (ok && argc==3 && !strcmp(argv[1],"get")) ok=fetch(argv[2]);

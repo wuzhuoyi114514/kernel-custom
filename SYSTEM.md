@@ -13,6 +13,27 @@
 
 两个默认启动入口共用 `S4_ROOT`，首次运行创建持久根盘，后续启动保留账号和用户文件。`RAM64`、`SMP64` 控制 `make run` 的内存和核数，`REAL_MEM`、`SMP64` 控制 `make runreal`。无图形环境可用 `make run S4_GRAPHICS='-vga std -display none'` 或 `make runreal REAL_DISPLAY='-display none'`。第四阶段首次启动要求设置 root 和 user 的密码，之后登录进入 Shell，可运行 `desktop` 打开桌面。
 
+第四阶段提供本地用户管理命令，共用 `/etc/passwd`、`/etc/shadow` 和 `/etc/group`。新账户的密码默认锁定，root 通过 `passwd 用户名` 设置密码后即可登录。密码至少 8 个字符，保存为带随机盐的 SHA-512 crypt 哈希。`login`、`passwd`、`su` 和 `sudo` 从控制台读取密码并关闭回显。
+
+| 命令 | 行为 |
+|---|---|
+| `useradd -m -G sudo alice` | 创建用户和同名主组，建立权限为 0700 的主目录，加入 sudo 附加组 |
+| `useradd -u 1200 -g user -d /home/alice -s /bin/bash alice` | 指定 UID、已有主组、主目录和 Shell，UID 范围为 1000 至 65534 |
+| `userdel [-r] alice` | 删除账户、密码和组成员记录，清理不再使用的同名主组，`-r` 同时递归删除 `/home` 下属于该用户且未共用的主目录 |
+| `passwd [alice]` | root 可设置任意账户密码，普通用户修改自己的密码前须验证当前密码 |
+| `passwd -l alice`、`passwd -u alice` | root 锁定或解锁密码，尚未设置密码的账户不能直接解锁 |
+| `su [-] [-c 命令] [-s Shell] [alice]` | 使用目标用户密码切换身份，root 免验证，`-` 同时切换主目录并设置登录 Shell 的 argv[0] |
+| `sudo [-n] [-u alice] 命令 参数` | 按 sudoers 授权，以调用者自己的密码验证，`-n` 在需要密码时直接失败 |
+| `groups [alice ...]` | 无参数时查询进程当前有效主组及附加组，有参数时读取账户组配置 |
+
+`useradd` 和 `userdel` 需要 root。`passwd`、`su`、`sudo` 在镜像中以 root 所有、04755 模式安装。默认 `/etc/sudoers` 允许 root 和 sudo 组运行所有命令，初始 user 账户不属于 sudo 组。支持的规则形式为 `用户名 ALL=(ALL:ALL) ALL` 或 `%组名 ALL=(ALL) ALL`。当前不支持命令白名单、NOPASSWD、include 和认证缓存，匹配到不支持的规则会拒绝授权。`su` 和 `sudo` 重建命令环境并重新装载目标账户的附加组。
+
+x86-64 内核区分 real、effective、saved UID/GID，支持 `setuid`、`setgid`、`setreuid`、`setregid`、`setresuid`、`setresgid`、`getresuid`、`getresgid`、`getgroups` 和 `setgroups`。最多保留 32 个附加组。exec 应用 ELF 文件的 setuid/setgid 位，更新 saved ID，并传递 AT_UID、AT_EUID、AT_GID、AT_EGID、AT_SECURE，使 glibc 安全加载模式过滤 LD_PRELOAD 等环境变量。修改文件所有者或由普通用户写入、截断文件时清除相应 set-ID 位。
+
+账户写入使用 `/etc/.pwd.lock` 排斥并发修改，通过私有临时文件和 rename 发布，shadow 保持 root 所有、0600 模式。多文件更新失败时会尝试恢复原内容，突然断电不保证跨文件事务原子性，进程被强制终止后可能需要 root 检查并删除遗留锁文件。当前不使用 PAM/NSS 或实现密码有效期策略，删除用户不会终止其已运行进程。
+
+`make run` 和 `make runreal` 的持久根升级会安装这些命令并保留已有账户与 sudoers 配置。`make test-stage4` 在 NVMe 和 USB 临时根上验证账户操作、密码回显、授权拒绝、身份切换、附加组隔离和重启后登录，并用专用 Linux ABI 探针检查 saved ID、set-ID 权限与安全加载模式。
+
 ## 内核启动参数
 
 第四阶段的 `make run`、`make runreal`、`make runusb` 和镜像构建目标都接受 `CMDLINE`。参数改变后，下一次构建会更新对应的启动镜像，无需 `make clean`。
@@ -31,7 +52,7 @@ make stage4-usb-image CMDLINE='init=/sbin/init root=/dev/usb0 quiet'
 
 ## 第四阶段的验证范围
 
-`make test-stage4` 在临时磁盘上检查单 U 盘启动、独立 NVMe 与 USB 根盘、旧盘升级、PID 1、登录、权限和重启持久化。还会测试 RTL8139 与 E1000 的 DHCP 和 ping、AC’97 播放波形、本地软件包安装与升级，以及桌面客户端的键鼠输入和文件保存。Wi-Fi 测试使用模拟的 ESP-AT 串口对端，未连接无线网络。
+`make test-stage4` 在临时磁盘上检查单 U 盘启动、独立 NVMe 与 USB 根盘、旧盘升级、PID 1、登录、权限和重启持久化。还会验证 systemd 风格启动日志、常用 GNU 工具（`sed`、`awk`、`diff`、`md5sum`、`tar`、`gzip` 等）、RTL8139 与 E1000 的 DHCP 和 ping、AC’97 播放波形、本地软件包安装与升级，以及桌面客户端的键鼠输入和文件保存。Wi-Fi 测试使用模拟的 ESP-AT 串口对端，未连接无线网络。
 
 `make test-stage4-cmdline` 直接检查三个临时镜像中 EFI 分区的启动参数，覆盖参数优先级、显式根盘、配置文件变化和增量构建。系统和 panic 回归固定使用默认启动参数，避免本地维护配置影响测试。
 
@@ -46,6 +67,20 @@ make stage4-usb-image CMDLINE='init=/sbin/init root=/dev/usb0 quiet'
 ## PID 1 与服务管理
 
 i386 和 x86-64 默认通过原生静态程序 `/sbin/init` 启动。它作为 PID 1 常驻，按 `/etc/inittab` 启动服务，回收退出的子进程和托管的孤儿进程。空闲时通过内核定时等待阻塞，每 100 ms 最多检查一次服务和管理请求。
+
+启动和服务变化使用近似 systemd 的纯文本状态行，串口和屏幕内容一致：
+
+```text
+AkaOS init started as PID 1
+Welcome to AkaOS 0.1 x86_64!
+[  OK  ] Finished boot (/bin/sh /etc/rcS).
+[  OK  ] Reached target Basic System.
+[  OK  ] Started console (/bin/sh).
+[  OK  ] Reached target Multi-User System.
+AkaOS boot completed in 0.130s.
+```
+
+服务成功退出显示 `[  OK  ] Finished`，停止显示 `Stopped`，失败显示 `[FAILED] Failed ... (status N).`，自动重启显示 `Scheduled restart ... in Ns.`。关机会先停止服务并输出 `Reached target Shutdown.`，随后打印原有的 `init: rebooting` 或 `init: powering off`。帧缓冲文本模式不渲染 ANSI 颜色，因此状态标签使用固定宽度的中括号文本。`quiet` 或 `boot_silent` 启动参数隐藏启动欢迎、服务状态行和完成行；PID 1 起始行、关机进度和电源操作结果仍会输出。
 
 精简镜像默认启动 `/bin/sh`，第四阶段镜像启动 `/usr/bin/login`。登录成功后 login 直接执行用户 Shell，退出时由 init 再次启动 login。x86-64 保留 UID/GID 权限和登录会话后台任务清理。i386 当前没有用户身份隔离。
 
@@ -82,7 +117,7 @@ poweroff
 
 新 ext2 卷标为 AKAOS，内核及镜像工具继续接受旧卷标 ANTIGRAVITY。默认持久盘优先选用已有的 akaos 镜像，否则复用对应的 antigravity 镜像。
 
-make run、make runreal 和 make run-stage4 在启动前检查持久盘中的 init、initctl、Shell 和 login，与当前种子不同时更新这些程序，并补齐缺失的 /etc/inittab、/etc/rcS 和 /etc/rc.shutdown。已有的服务配置、启动脚本、账号、密码和用户文件保留。更新在临时副本上执行并通过文件系统检查后替换原盘。完整原盘保存在同目录的“根盘文件名.pre-init.bak”，后续备份加数字后缀。程序和配置均无需更新时不改写根盘。QEMU 使用中的盘会拒绝迁移。
+make run、make runreal 和 make run-stage4 在启动前检查持久盘中的 init、initctl、Shell、login、用户管理命令和 Wayland 桌面运行环境，与当前种子不同时更新，并补齐缺失的 /etc/inittab、/etc/rcS 和 /etc/rc.shutdown。已有的服务配置、启动脚本、账号、密码和用户文件保留。更新在临时副本上执行并通过文件系统检查后替换原盘。完整原盘保存在同目录的“根盘文件名.pre-init.bak”，后续备份加数字后缀。程序和配置均无需更新时不改写根盘。QEMU 使用中的盘会拒绝迁移。桌面升级使用种子中生成的 `/etc/wayland.files` 安装客户端和匹配的运行库，其他新增 GNU 工具仍需新镜像。
 
 仅运行 make stage4-image 会重建启动盘和种子，不修改已有持久盘。手动启动 QEMU 前可执行以下命令，将最后的路径换成实际根盘。其他架构的旧持久盘也可使用对应架构的种子安装 init，架构必须一致。
 
@@ -166,23 +201,35 @@ gcc hello.c -o /tmp/hello
 
 `stage3` 应打印 `stage3 PASS`。排序管道依次输出 `a` 和 `b`。Python 脚本通过 `math` 和 `json` 输出 7 的阶乘 5040。GCC 在虚拟机内读取含 `stdio.h` 的 C 源文件，调用 `cc1`、`as`、`collect2` 和 `ld` 生成可执行文件，运行后输出 `GCC result 42`。
 
+镜像还带有常用的 GNU 工具，可直接在原生 Shell 或管道中使用：
+
+- 文本处理：`sed`、`awk`、`diff`、`cmp`、`nl`、`paste`、`join`、`comm`、`fold`、`split`、`tee`、`xargs`、`shuf`、`truncate`
+- 文件与路径：`stat`、`chmod`、`chown`、`basename`、`dirname`、`realpath`、`readlink`、`du`、`dd`、`mktemp`、`tree`
+- 校验与编码：`md5sum`、`sha1sum`、`sha256sum`、`od`、`hexdump`、`base64`
+- 归档与压缩：`tar`、`gzip`、`bzip2`、`xz`
+- 其他：`expr`、`yes`、`timeout`、`nproc`、`printenv`、`kill`
+
+`sed -i`、`tar -cf/-xf`、`gzip`/`bzip2`/`xz` 对文件而不是仅标准输入进行操作，依赖 `chmod`、`chown`、`fchmodat`、`fchownat` 和 `utimensat` 元数据调用。与原生 `/bin` 命令同名的程序（如 `cat`、`cp`、`rm`、`mkdir`）仍优先使用原生版本；需要 GNU 行为时请使用 `/usr/bin/名称`。
+
 ### 构建依赖与验证
 
 `tools/mk_linux64.py` 从本机复制 x86-64 glibc 程序、动态解释器、依赖库、选定的 Python 标准库和 C 开发文件。构建不下载发行版镜像。需要本机有 `/usr/bin/bash`、GNU Coreutils、`/usr/bin/python3`、GCC、binutils、glibc 开发头、`ldd` 及原有 EFI 和 ext2 构建工具。使用与 `/usr/bin/python3` 一致的系统 Python 构建。本次在 Arch Linux 上验证了 Bash 5.3.20、Coreutils 9.12、Python 3.14.10 和 GCC 16.2.1。宿主机升级后可用 `make -B stage3-image` 重建，其他发行版的安装路径、动态库和工具链布局可能需要调整。生成的镜像包含宿主机软件，仅作本地测试。
 
-`make test-stage3` 在临时根盘副本上启动 QEMU q35、OVMF 和 512 MiB RAM。单核和四核各运行两轮 `tools/stage3.c` 编译的 glibc 程序。四核还检查 Bash 交互、信号陷阱、管道和重定向，运行 GNU `ls`、`sort`、`head`、`cat`，执行 Python 脚本和线程，编译、链接并运行 C 程序。脚本检查退出码、输出以及关机后的 `e2fsck -fn`。串口日志位于 `build/x86_64/tests/linux/`。
+`make test-stage3` 在临时根盘副本上启动 QEMU q35、OVMF 和 512 MiB RAM。单核和四核各运行两轮 `tools/stage3.c` 编译的 glibc 程序。四核还检查 Bash 交互、信号陷阱、管道和重定向，运行 GNU `ls`、`sort`、`head`、`cat`，并验证 `sed`、`awk`、`diff`、`md5sum`、`chmod`/`chown`、`tar` 和 `gzip` 管道，执行 Python 脚本和线程，编译、链接并运行 C 程序。脚本检查退出码、输出以及关机后的 `e2fsck -fn`。串口日志位于 `build/x86_64/tests/linux/`。
 
 ### 兼容范围
 
 | 功能 | 当前覆盖 |
 |---|---|
 | ELF64 与内存 | `ET_EXEC` 的低地址窗口为 4 至 64 MiB，`ET_DYN` 主程序从 512 GiB 开始。支持 `PT_INTERP`、辅助向量、按需文件映射、私有匿名映射、固定映射、`mprotect`、`munmap` 和 COW。解释器按 ELF 中的绝对路径加载。 |
-| 系统调用 | `kernel64/linux64.h` 列出已分派的调用号。Linux 程序使用 `syscall`，每个 CPU 单独切换栈。文件接口包括 `openat`、`statx`、向量 I/O、目录遍历、终端查询、管道和执行时关闭描述符。未实现的调用返回 `-ENOSYS`。 |
+| 系统调用 | `kernel64/linux64.h` 列出已分派的调用号。Linux 程序使用 `syscall`，每个 CPU 单独切换栈。文件接口包括 `openat`、`statx`、向量 I/O、目录遍历、终端查询、管道和执行时关闭描述符，并支持 `chmod`、`chown`、`fchmodat`、`fchownat`、`utimensat` 等元数据更新。未实现的调用返回 `-ENOSYS`。 |
 | 信号 | 支持处理函数、线程掩码、待处理信号、备用栈、`rt_sigreturn`、进程和线程投递、`SIGCHLD`、`SIGPIPE`、定时闹钟及用户异常。测试包含捕获 `SIGSEGV`、恢复页面权限并继续执行。 |
 | pthread 与 futex | glibc 使用 `clone`、FS 基址、线程 ID 清除和等待唤醒。测试覆盖 TLS、互斥锁、条件变量、join、持有健壮互斥锁的线程退出、超时和比较失败。支持进程内 `WAIT`、`WAKE` 以及位集变体。 |
 | 事件等待 | 支持 `poll`、`ppoll`、`select`、`pselect6` 和 epoll 系列。epoll 监视管道和终端，支持水平触发、边沿触发、单次通知、重新启用和关闭通知。时间精度为 10 ms。 |
 
-这是经上述程序验证的 Linux 用户态 ABI 子集。当前使用固定布局和单用户身份，最多 128 个任务、每进程 256 个描述符。`execve` 要求只有主线程存活，`vfork` 使用写时复制。暂不支持可写共享文件映射、进程间 futex、完整实时信号队列、完整终端作业控制或 Linux 网络套接字。无硬件随机数时的计时器回退不适合生成密钥。镜像只带部分 Coreutils、Python 扩展和 C 头文件，尚未在物理机上验证。
+这是经上述程序验证的 Linux 用户态 ABI 子集。当前使用固定布局，最多 128 个任务、每进程 256 个描述符，支持本地多用户身份。`execve` 要求只有主线程存活，`vfork` 使用写时复制。Linux 本地流套接字支持 Wayland 所需的描述符传递和事件等待，memfd 和普通 ext2 文件支持可写共享映射、`msync` 与映射期间的截断保护。文件锁支持 `fcntl` 的进程级区间锁，`eventfd` 可用于 poll/epoll，IPv4 套接字接口仍为子集。进程间 futex、完整实时信号队列和完整终端作业控制尚未实现。无硬件随机数时的计时器回退不适合生成密钥。镜像只带部分 Coreutils、Python 扩展和 C 头文件，尚未在物理机上验证。
+
+第四阶段镜像还安装宿主机的 `sqlite3`、`curl` 和 `git` 及其动态库。`python3` 包含 HTTP 服务所需的 IDNA codec。`tools/apps_abi.c` 探针在 `make test-stage4` 中验证 `fsync`/`fdatasync` 错误码、稀疏文件和缩小 `ftruncate`、文件 `MAP_SHARED`、`fcntl` 区间锁、`eventfd` 以及 UDP 的 `getsockname`、`getsockopt`、`sendto`、`recvfrom` 和 poll。
 
 ## 根文件系统
 
@@ -374,7 +421,59 @@ i386 兼容层尚不支持 Linux ELF64、多线程、完整的信号处理和共
 用 `net ping 10.0.2.2` 检查虚拟网关。默认启动只启用本机回环，
 可以用 `net ping 127.0.0.1` 自测。DNS、HTTP 和套接字用法见 [网络设计](NETWORK.md)。
 
+## 用户态 DRM 运行时
+
+第四阶段提供独立的实验性显示路径。宿主机需要能运行 `pkg-config --cflags libdrm`。用默认的 `make run` 启动 QEMU Standard VGA，在文本控制台以 root 登录后运行
+
+```sh
+drm-run user /usr/bin/drm-demo
+```
+
+屏幕左右两半应显示深蓝色和薄荷绿色，控制台打印当前分辨率、`XRGB8888` 和目标用户的 UID。演示结束后用 `clear` 清屏。请在退出桌面后运行，内核控制台和桌面仍然共用这块显存。
+
+### 设备租约与降权
+
+XSCore 通过 [PCI 接口](include/aka_pci.h) 导出经过启动检查的设备窗口。`/dev/aka-pci` 的每个打开文件最多独占一个设备，进程内的 `dup` 共享租约。关闭控制 fd 后，已有 MMIO 映射仍然持有租约。最后一个 fd 和最后一段映射都释放后，其他进程才能接管。独占范围限于这个代理，控制台仍可能写显存。
+
+- 打开、枚举、申请、建立映射、绑定或解绑中断、触发 EDU 测试中断都检查当前有效 UID，只有 root 可操作。降权后保留原映射权限。持有已绑定 EDU 控制 fd 的进程仍可确认该设备的待处理中断。
+- MMIO 映射不可执行，也不能用 `mprotect` 更改权限。PCI 控制 fd 和映射均不随 `fork` 继承，成功 `exec` 时一律释放，即使清除了 `FD_CLOEXEC`。通过 `SCM_RIGHTS` 传递控制 fd 会返回 `EOPNOTSUPP`。
+- [Bochs 驱动](stage4/drm/bochs.c) 只用 MMIO。它从 [QEMU Standard VGA](https://www.qemu.org/docs/master/specs/standard-vga.html) 的只读 BAR2 读取 DISPI 模式和行距，向 BAR0 写入像素。内核只映射与 GOP 基址相符的当前显示区域，长度按页向上取整。驱动不使用端口 I/O 或 `iopl`。
+- `drm-run` 完成映射后关闭 PCI 控制 fd，加载目标账户的附加组，将真实、有效和保存的 UID/GID 切换到该账户，再设置 `PR_SET_NO_NEW_PRIVS`。Stage4 按进程保存此标志，同进程线程共享，子进程继承，`exec` 保留。设置后不能清除，执行文件的 setuid/setgid 位不再改变身份。运行时关闭多余 fd 后创建套接字对并启动客户端。
+
+### 客户端协议
+
+客户端从 `AKA_DRM_FD` 获取 Unix 流套接字。[协议](stage4/drm/protocol.h) 每次发送一个 40 字节请求并等待同样大小的回复。下表是[运行时](stage4/drm/runtime.c) 识别的全部命令。Linux DRM 命令号和参数结构用于这条 IPC，客户端不能直接向套接字发 DRM ioctl。
+
+| 命令 | 行为与限制 |
+|---|---|
+| `AKA_DRM_MODE` | 私有查询，只返回当前宽高 |
+| `DRM_IOCTL_GET_CAP` | 只接受 `DRM_CAP_DUMB_BUFFER`，其他能力返回 `-EINVAL` |
+| `DRM_IOCTL_MODE_CREATE_DUMB` | 只接受当前分辨率、32 bpp、零 flags，单客户端最多一个缓冲区 |
+| `DRM_IOCTL_MODE_MAP_DUMB` | 用 `SCM_RIGHTS` 返回禁止扩缩的 memfd，映射偏移为 0 |
+| `DRM_IOCTL_MODE_ADDFB` | 一个旧式 XRGB8888 帧缓冲，深度 24，行距为宽度乘 4 |
+| `DRM_IOCTL_MODE_DIRTYFB` | CPU 复制整帧到显存，不接受裁剪列表或标志 |
+| `DRM_IOCTL_MODE_RMFB` | 移除帧缓冲 ID |
+| `DRM_IOCTL_MODE_DESTROY_DUMB` | 释放运行时的缓冲引用，仍关联帧缓冲时返回 `-EBUSY` |
+
+其他命令的回复状态为 `-ENOTTY`，包括 `SETCRTC`、`PAGE_FLIP`、`ATOMIC` 和 `ADDFB2`。当前没有通用 GEM、PRIME、fence、DRM master、输出管理或通用 `/dev/dri/card0`。客户端已取得的 memfd 和映射在服务退出后仍可使用，所有持有者释放引用后才回收内存。
+
+### EDU 中断与回收
+
+标准 VGA 没有 MSI。独立的 [QEMU EDU](https://www.qemu.org/docs/master/specs/edu.html) 用于验证中断。内核仅开放只读寄存器页，触发和确认通过专用 ioctl 完成。绑定要求计数为零的非信号量模式 eventfd。[用户态适配层](stage4/drm/linux.c) 用 `poll` 等待可读，非阻塞读取一次计数后调用一次处理函数。
+
+收到有效 MSI 后，内核屏蔽 MSI，保持 INTx 禁用，并通知 eventfd。计数达到 `UINT64_MAX - 1` 时保持可读，不再累加。驱动应读取偏移 `0x24` 的锁存状态并用 `AKA_PCI_EDU_ACK` 确认。相同原因位会合并，无法从计数还原发生次数。未命中任何待处理位的确认返回 `EINVAL`。部分确认后仍有状态时重新通知，全部清除后才恢复 MSI。驱动不确认时中断保持屏蔽。解绑或租约释放会关闭 MSI 和总线主控、清空设备状态并解除路由，已排入旧 eventfd 的通知仍可读取。
+
+### 验证范围
+
+`make test-stage4-drm` 在临时 NVMe 根盘上运行 [ABI 探针](tools/drm_abi.c)。测试覆盖降权前后权限、set-ID 执行对照、分段解除映射、fork 和 exec 隔离、拒绝转交控制 fd、屏蔽期间 4096 次触发、部分及无效确认、计数饱和与恢复。设备持有者在中断待确认时分别被 SIGKILL 终止和因写只读 EDU 页触发 SIGSEGV。串口应仅出现一次来自 `/usr/bin/drm-abi` 的预期写保护故障。重领设备后检查状态清零和新旧 eventfd 的投递。
+
+测试还在客户端持有映射时连续三轮强制终止 `drm-run`，检查断连、共享像素、重新申请和空闲内存变化。允许 1 MiB 波动，用于发现整帧泄漏。随后运行两次显示演示并校验 QMP 截图像素。日志和截图在 `build/stage4/test-drm/`。
+
+当前只在 QEMU 验证。此路径独立于 Wayland、Hyprland 和 VirGL，不支持加载原版 Linux 内核模块。EDU 绑定期间为 MSI 写入启用总线主控，同页 DMA 寄存器始终禁止用户态写入。尚无通用 DMA 隔离。CPU 页表不能限制设备访存。接入可编程 DMA 设备前，需要用 IOMMU 限定设备可访问的页，或由可信组件独占 DMA 编程并验证地址、长度和缓冲区生命周期。
+
 ## Wayland 图形演示
+
+第四阶段登录后运行 `desktop`。桌面 Terminal 可以启动 Linux `wayland-info`、`weston-simple-shm` 和 `wayland-demo`，支持标准本地套接字、共享内存绘制和键鼠输入。协议范围、限制、宿主构建依赖和验证方法见 [Wayland 桌面说明](WAYLAND.md#第四阶段-x86-64-桌面)。
 
 在用户 Shell 输入 `compositor` 启动两个客户端。按 Tab 切换焦点，用方向键
 移动窗口，也可以用鼠标左键拖动标题栏。按 Q 退出并返回 Shell。

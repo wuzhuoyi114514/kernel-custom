@@ -20,7 +20,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="akaos-fbcon-") as directory:
         temporary = Path(directory)
         # Avoid shadowing host libc with the kernel's freestanding headers.
-        for header in ("fbcon.h", "fb.h", "vga.h", "panic.h"):
+        for header in ("fbcon.h", "terminal.h", "fb.h", "vga.h", "panic.h"):
             shutil.copyfile(REPO / "include" / header, temporary / header)
         executable = temporary / "test-fbcon"
         command = [args.cc, "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",

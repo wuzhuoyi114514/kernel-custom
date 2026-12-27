@@ -1,6 +1,7 @@
 /* Native 64-bit file descriptions. The ext2 module stays mapped in the
  * supervisor region. Calls into the shared ext2 implementation hold the lock. */
 #include "files.h"
+#include <aka_pci.h>
 #include <fs_runtime.h>
 #include <fcntl.h>
 #include <keyboard.h>
@@ -13,14 +14,15 @@ struct ext2_group_desc *fs_gdt;
 struct ext2_superblock *g_sb;
 void fs_start(struct multiboot_info *mb, int drive) {
     /* Statically linked below 4 GiB, as are the block cache's DMA buffers. */
-    static _Alignas(1024) uint8_t super[1024], groups[1024];
+    static _Alignas(1024) uint8_t super[1024], groups[1024 * EXT2_GDT_BLOCKS];
     g_sb = (void *)super;
     fs_gdt = (void *)groups;
     if (!disk_boot_module_init(0x2badb002, (uintptr_t)mb)) panic64("missing ext2 module");
     if (drive >= 0 && drive < 2 && !disk_ahci_init()) drive = -1;
     if (!probe_ext2_partition(drive, g_sb)) panic64("no usable ext2 root");
     fs_init(g_sb);
-    read_fs_block(2, groups);
+    for (unsigned i = 0; i < ext2_gdt_blocks(g_sb); i++)
+        read_fs_block(2 + i, groups + i * 1024);
     print("ext2 root %s %u KiB\n", g_root_drive == DISK_BOOT_DRIVE ? "module" :
           g_root_drive == DISK_NVME ? "NVMe" : g_root_drive == DISK_USB ? "USB" : "SATA",
           (uint64_t)g_sb->s_blocks_count);
@@ -75,17 +77,37 @@ void fill(vfs_node_t *node, unsigned ino) {
     node->ctime = inode.i_ctime;
     node->internal_id = ino;
 }
-bool permitted(struct process *p, const vfs_node_t *node, unsigned mask) {
+static bool member_of(const struct process *p, unsigned gid, unsigned primary) {
+    if (primary == gid) return true;
+    for (unsigned i = 0; i < p->ngroups; i++)
+        if (p->groups[i] == gid) return true;
+    return false;
+}
+bool in_group(const struct process *p, unsigned gid) {
+    return member_of(p, gid, p->gid);
+}
+/* A writable descriptor may outlive chmod/chown. Recheck the inode before
+ * every data mutation so unprivileged writes cannot preserve set-ID bits. */
+bool clear_setid(struct process *p, vfs_node_t *node) {
+    fill(node, node->internal_id);
+    if (!p->uid || !(node->mode & 06000)) return true;
+    return ext2_chmod(node->internal_id, node->mode & ~06000);
+}
+bool permitted_ids(struct process *p, const vfs_node_t *node, unsigned mask, bool real) {
     if (mask & ~7u) return false;
-    if (!p->uid) return !(mask & 1) || node->type == VFS_TYPE_DIR || (node->mode & 0111);
-    unsigned shift = p->uid == node->uid ? 6 : p->gid == node->gid ? 3 : 0;
+    unsigned uid = real ? p->ruid : p->uid, gid = real ? p->rgid : p->gid;
+    if (!uid) return !(mask & 1) || node->type == VFS_TYPE_DIR || (node->mode & 0111);
+    unsigned shift = uid == node->uid ? 6 : member_of(p, node->gid, gid) ? 3 : 0;
     return ((node->mode >> shift) & mask) == mask;
+}
+bool permitted(struct process *p, const vfs_node_t *node, unsigned mask) {
+    return permitted_ids(p, node, mask, false);
 }
 static bool removable(struct process *p, const vfs_node_t *dir, const vfs_node_t *node) {
     return permitted(p, dir, 3) && (!(dir->mode & 01000) || !p->uid ||
            p->uid == dir->uid || !node || p->uid == node->uid);
 }
-int lookup(struct process *p, const char *path, vfs_node_t *node) {
+int lookup_ids(struct process *p, const char *path, vfs_node_t *node, bool real) {
     if (*path != '/') return -ENOENT;
     unsigned ino = 2;
     while (*path) {
@@ -99,17 +121,20 @@ int lookup(struct process *p, const char *path, vfs_node_t *node) {
             name[i++] = *path++;
         }
         name[i] = 0;
-        if (p->uid) {
+        if (real ? p->ruid : p->uid) {
             vfs_node_t dir;
             fill(&dir, ino);
             if (dir.type != VFS_TYPE_DIR) return -ENOTDIR;
-            if (!permitted(p, &dir, 1)) return -EACCES;
+            if (!permitted_ids(p, &dir, 1, real)) return -EACCES;
         }
         ino = ext2_lookup(ino, name);
         if (!ino) return -ENOENT;
     }
     fill(node, ino);
     return 0;
+}
+int lookup(struct process *p, const char *path, vfs_node_t *node) {
+    return lookup_ids(p, path, node, false);
 }
 static const char *parent(struct process *p, char *path, vfs_node_t *dir) {
     int n = strlen(path);
@@ -121,13 +146,28 @@ static const char *parent(struct process *p, char *path, vfs_node_t *dir) {
     path[n - 1] = '/';
     return result || dir->type != VFS_TYPE_DIR ? NULL : path + n;
 }
+int remove_path(struct process *p, char *path, bool directory) {
+    int kind = special(path);
+    if (kind != DISK || !strncmp(path, "/dev/", 5) || !strncmp(path, "/proc/", 6)) return -EROFS;
+    vfs_node_t node = {0}, dir;
+    int err = lookup(p, path, &node);
+    if (err) return err;
+    const char *name = parent(p, path, &dir);
+    if (!name) return -ENOENT;
+    if (!removable(p, &dir, &node)) return -EACCES;
+    if (file_mapped(node.internal_id)) return -EBUSY;
+    return ext2_remove(&dir, name, directory);
+}
 
 static const char *const reports[] = {"version", "meminfo", "uptime", "tasks", "cmdline",
                                       "mounts",  "cpuinfo", "vmstat", "input", "net"};
 int special(const char *path) {
     if (!strcmp(path, "/dev/tty") || !strcmp(path, "/dev/console")) return TTY;
+    if (!strcmp(path, "/dev/ptmx")) return PTY_MASTER;
+    if (!strncmp(path, "/dev/pts/", 9)) return PTY_SLAVE;
     if (!strcmp(path, "/dev/dsp") && audio_present()) return AUDIO;
     if (!strcmp(path, "/dev/ttyS1")) return UART2;
+    if (!strcmp(path, AKA_PCI_NODE)) return USER_PCI;
     if (!strcmp(path, "/dev/null")) return SINK;
     if (!strcmp(path, "/dev/zero")) return ZERO;
     if (!strcmp(path, "/proc")) return PROC_DIR;
@@ -152,17 +192,27 @@ void file_init(struct process *p) {
 }
 void file_inherit(struct process *p, struct process *src) {
     memcpy(p->cloexec, src->cloexec, sizeof(p->cloexec));
-    for (int i = 0; i < MAX_FD; i++)
+    for (int i = 0; i < MAX_FD; i++) {
+        /* Like BAR mappings, PCI control descriptors stay in the owner process. */
+        if (src->files[i] && src->files[i]->kind == USER_PCI) {
+            p->cloexec[i] = false;
+            continue;
+        }
         if ((p->files[i] = src->files[i])) p->files[i]->refs++;
+    }
 }
 void drop(struct file *f) {
     if (!f || --f->refs) return;
+    if (f->flock_mode) flock_release(f);
     forget_watches(f);
     local_close(f->local);
     if (f->pages) {
         for (unsigned i=0;i<f->node.size;i+=PAGE) page_put(f->pages[i/PAGE]);
         kfree(f->pages);
     }
+    if (f->kind == TTY) display_close(f);
+    if (f->kind == PTY_MASTER || f->kind == PTY_SLAVE) pty_close(f);
+    if (f->kind == USER_PCI) user_pci_close(f);
     if (f->kind == UART2) uart_close();
     if (f->socket) net_close(f->socket);
     if (f->pipe) {
@@ -179,8 +229,10 @@ void drop(struct file *f) {
     kfree(f);
 }
 void file_exec(struct process *p) {
+    p->tty_pending = 0;
     for (unsigned i = 0; i < MAX_FD; i++)
-        if (p->cloexec[i]) {
+        if (p->cloexec[i] || (p->files[i] && p->files[i]->kind == USER_PCI)) {
+            unlock_file(p, p->files[i]);
             drop(p->files[i]);
             p->files[i] = NULL;
             p->cloexec[i] = false;
@@ -195,6 +247,7 @@ int file_mapping(struct process *p, unsigned fd, vfs_node_t *node) {
 }
 void file_release(struct process *p) {
     for (unsigned i = 0; i < MAX_FD; i++) {
+        unlock_file(p, p->files[i]);
         drop(p->files[i]);
         p->files[i] = NULL;
     }
@@ -212,11 +265,23 @@ int open_file(struct process *p, char *path, unsigned flags, unsigned mode) {
     struct file *f = new_file(kind, flags);
     if (!f) return -ENOMEM;
     int err = flags & O_CREAT ? -EROFS : -ENOENT;
+    if (kind == USER_PCI && (p->uid || (flags & 3) != O_RDWR)) {
+        err = -EACCES;
+        goto fail;
+    }
     if (kind == UART2 && (p->uid || !uart_open())) {
         kfree(f);
         return p->uid ? -EACCES : -ENODEV;
     }
     strcpy(f->path, path);
+    if (kind == PTY_MASTER || kind == PTY_SLAVE || !strcmp(path, "/dev/tty")) {
+        if (flags & O_DIRECTORY) {
+            err = -EINVAL;
+            goto fail;
+        }
+        err = pty_open(p, f, path);
+        if (err) goto fail;
+    }
     if (kind == DISK) {
         if (!strncmp(path, "/proc/", 6) || !strncmp(path, "/dev/", 5)) goto fail;
         if ((flags & O_DIRECTORY) && (flags & O_CREAT)) {
@@ -251,7 +316,12 @@ int open_file(struct process *p, char *path, unsigned flags, unsigned mode) {
             err = -EISDIR;
             goto fail;
         }
-        if ((flags & O_TRUNC) && (flags & 3) && !ext2_truncate(f->node.internal_id)) {
+        if ((flags & O_TRUNC) && (flags & 3) && file_mapped(f->node.internal_id)) {
+            err = -EBUSY;
+            goto fail;
+        }
+        if ((flags & O_TRUNC) && (flags & 3) &&
+            (!clear_setid(p, &f->node) || !ext2_truncate(f->node.internal_id))) {
             err = -EIO;
             goto fail;
         }
@@ -325,12 +395,37 @@ static int pipe_io(struct task *t, struct pipe_buf *q, uint8_t *buf, unsigned n,
 }
 int transfer(struct task *t, struct file *f, uintptr_t addr, unsigned n, bool write) {
     if ((f->flags & 3) == (write ? O_RDONLY : O_WRONLY)) return -EBADF;
+    if (f->kind == TIMERFD || f->kind == SIGNALFD) return source_read(t, f, addr, n);
+    if (f->kind == EVENTFD) {
+        if (n < 8 || (write && n != 8)) return -EINVAL;
+        if (!user_range(t->proc->mm, addr, 8, !write)) return -EFAULT;
+        uint64_t value = 0;
+        if (write) memcpy(&value, (void *)addr, 8);
+        if (value == UINT64_MAX) return -EINVAL;
+        if (write ? value > UINT64_MAX - 1 - f->counter : !f->counter) {
+            if (f->flags & O_NONBLOCK) return -EAGAIN;
+            if (t->pending & ~t->blocked) return -EINTR;
+            block(t, WAIT_EVENT, NULL);
+            return 0;
+        }
+        if (write) f->counter += value;
+        else {
+            value = f->semaphore ? 1 : f->counter;
+            f->counter -= value;
+            memcpy((void *)addr, &value, 8);
+        }
+        file_changed(f);
+        return 8;
+    }
     if (!n) return 0;
     n = MIN(n, 65536u);
     if (!user_range(t->proc->mm, addr, n, !write)) return -EFAULT;
     uint8_t *buf = (void *)addr;
     switch (f->kind) {
-    case LOCAL: return local_io(f->local,buf,n,write);
+    case LOCAL: return local_io(t,f,buf,n,write);
+    case PTY_MASTER: case PTY_SLAVE: return pty_io(t,f,buf,n,write);
+    case SHARED: return shared_io(f,buf,n,write);
+    case USER_PCI: return -EINVAL;
     case AUDIO: return write ? audio_write(t,f,buf,n) : -EBADF;
     case UART2: return uart_io(t,f,buf,n,write);
     case INET: return socket_io(t, f, buf, n, write, 0);
@@ -349,7 +444,22 @@ int transfer(struct task *t, struct file *f, uintptr_t addr, unsigned n, bool wr
         return ret;
     case TTY: {
         if (write) {
-            console_bytes((char *)buf, n);
+            if (t->proc->linux_abi) terminal_bytes(t->proc, (char *)buf, n);
+            else console_bytes((char *)buf, n);
+            return n;
+        }
+        struct process *p = t->proc;
+        if (display_active()) {
+            if (f->flags & O_NONBLOCK) return -EAGAIN;
+            block(t, WAIT_INPUT, NULL);
+            return 0;
+        }
+        if (p->tty_pending) {
+            n = MIN(n, p->tty_pending);
+            memcpy(buf, p->tty_reply, n);
+            p->tty_pending -= n;
+            memmove(p->tty_reply, p->tty_reply + n, p->tty_pending);
+            file_changed(f);
             return n;
         }
         char ch = keyboard_buffer_pop();
@@ -371,12 +481,12 @@ int transfer(struct task *t, struct file *f, uintptr_t addr, unsigned n, bool wr
         return n;
     case DISK: {
         if (f->node.type == VFS_TYPE_DIR) return -EISDIR;
+        if (write && !clear_setid(t->proc, &f->node)) return -EIO;
         if (write && (f->flags & O_APPEND)) {
             fill(&f->node, f->node.internal_id);
             f->off = f->node.size;
         }
-        int result = write ? ext2_write_file(f->node.internal_id, f->off, n, buf)
-                           : ext2_vfs_read(&f->node, f->off, n, buf);
+        int result = disk_transfer(&f->node, f->off, n, buf, write);
         if (result > 0) f->off += result;
         return result;
     }
@@ -395,7 +505,7 @@ static int path_call(struct task *t) {
     int kind = special(path);
     int err = lookup(p, path, &node);
     if (kind != DISK && kind != PROC_DIR) {
-        node.mode = kind == REPORT ? 0100444 : 0020666;
+        node.mode = kind == REPORT ? 0100444 : kind == USER_PCI ? 0020600 : 0020666;
         err = 0;
     }
     if (nr == SYS_ACCESS) return err ? err : permitted(p, &node, arg) ? 0 : -EACCES;
@@ -446,8 +556,11 @@ static int path_call(struct task *t) {
         int result = lookup(p, other, &target);
         if (result && result != -ENOENT) return result;
         if (!removable(p, &dir2, result ? NULL : &target)) return -EACCES;
+        if (!result && target.internal_id != node.internal_id && file_mapped(target.internal_id))
+            return -EBUSY;
         return ext2_rename(&dir, name, &dir2, dest);
     }
+    if (file_mapped(node.internal_id)) return -EBUSY;
     return ext2_remove(&dir, name, nr == SYS_RMDIR);
 }
 static long perform(struct task *t) {
@@ -479,7 +592,7 @@ static long perform(struct task *t) {
         if (nr==SYS_SOCKET ? fd==1 : f && f->kind==LOCAL) return local_call(t);
         return socket_call(t);
     case SYS_SYNC:
-        return buffer_sync() ? 0 : -EIO;
+        return flush_mappings(0, false) && buffer_sync() ? 0 : -EIO;
     case SYS_MOUSE_READ: {
         struct mouse_event ev = {0};
         if (!user_range(p->mm, t->regs.rbx, sizeof(ev), true)) return -EFAULT;
@@ -498,9 +611,11 @@ static long perform(struct task *t) {
     case SYS_ISATTY:
         return f && f->kind == TTY;
     case SYS_CLEAR:
+        if (display_active()) return -EBUSY;
         fbcon_clear();
         return 0;
     case SYS_TTY_MOVE:
+        if (display_active()) return -EBUSY;
         return fbcon_move_cursor(fd, arg);
     case SYS_TTY_INTERRUPT:
         return keyboard_take_interrupt();
@@ -508,6 +623,7 @@ static long perform(struct task *t) {
         return (unsigned char)keyboard_buffer_pop();
     case SYS_CLOSE:
         if (!f) return -EBADF;
+        unlock_file(p, f);
         p->files[fd] = NULL;
         p->cloexec[fd] = false;
         drop(f);
@@ -518,6 +634,7 @@ static long perform(struct task *t) {
         if (dst == fd) return dst;
         p->cloexec[dst] = false;
         f->refs++;
+        unlock_file(p, p->files[dst]);
         drop(p->files[dst]);
         p->files[dst] = f;
         return dst;

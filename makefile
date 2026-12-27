@@ -248,6 +248,10 @@ U64 = $(K64)/user
 U64_MAIN = init initctl sh uname cp mv rm touch grep find edit stage2 net compositor wayland_client desktop64
 U64_RAW = hello ps free uptime input wltest
 U64_ELFS = $(addprefix $(U64)/,$(addsuffix .elf,$(U64_MAIN) $(U64_RAW)))
+$(U64)/seat_keymap.h: tools/mk_wayland_keymap.py
+	python3 -B $< $@
+$(U64)/desktop64.o $(U64)/compositor.o $(U64)/wltest.o: $(U64)/seat_keymap.h
+$(U64)/desktop64.o $(U64)/compositor.o $(U64)/wltest.o: K64_COMMON += -I$(U64)
 $(U64)/%.o: user/%.c makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(K64_COMMON) -mcmodel=large -Os -c $< -o $@
@@ -650,14 +654,86 @@ clean:
 # Fourth-stage native x86-64 system. Only the run target creates a persistent copy.
 S4_USB_IMAGE = $(S4)/akaos-stage4-usb.img
 S4_ROOT ?= $(if $(wildcard akaos-stage4-root.img),akaos-stage4-root.img,$(if $(wildcard antigravity-stage4-root.img),antigravity-stage4-root.img,akaos-stage4-root.img))
-S4_PROGRAMS = $(S4)/login $(S4)/pkg $(S4)/tone $(S4)/wifi
-$(S4)/login: LDLIBS += -lcrypt
-$(S4)/%: stage4/%.c makefile
+S4_PROGRAMS = $(S4)/login $(S4)/pkg $(S4)/tone $(S4)/wifi $(S4)/wlan \
+	$(S4)/useradd $(S4)/userdel $(S4)/passwd $(S4)/su $(S4)/sudo $(S4)/groups $(S4)/wayland-demo \
+	$(S4)/drm-run $(S4)/drm-demo
+S4_DRM_FLAGS = -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $$(pkg-config --cflags libdrm)
+$(S4)/drm-run: stage4/drm/runtime.c stage4/drm/bochs.c stage4/drm/linux.c stage4/drm/protocol.c stage4/drm/linux.h stage4/drm/protocol.h include/aka_pci.h stage4/userdb.h makefile
+$(S4)/drm-demo: stage4/drm/demo.c stage4/drm/protocol.c stage4/drm/protocol.h makefile
+$(S4)/drm-abi: tools/drm_abi.c stage4/drm/linux.c stage4/drm/protocol.c stage4/drm/protocol.h stage4/drm/linux.h include/aka_pci.h stage4/userdb.h makefile
+$(S4)/drm-run $(S4)/drm-demo $(S4)/drm-abi:
+	@mkdir -p $(dir $@)
+	$(CC) $(S4_DRM_FLAGS) $(filter %.c,$^) -o $@
+$(S4)/xdg-shell-client.h: /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
+	@mkdir -p $(dir $@)
+	wayland-scanner client-header $< $@
+$(S4)/xdg-shell-protocol.c: /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
+	@mkdir -p $(dir $@)
+	wayland-scanner private-code $< $@
+$(S4)/wayland-demo: stage4/wayland-demo.c $(S4)/xdg-shell-client.h $(S4)/xdg-shell-protocol.c makefile
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie -I$(S4) $< $(S4)/xdg-shell-protocol.c -o $@ $$(pkg-config --cflags --libs wayland-client xkbcommon)
+$(S4)/login $(S4)/passwd $(S4)/su $(S4)/sudo: LDLIBS += -lcrypt
+$(S4)/wlan: stage4/wifi.c makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $< -o $@ $(LDLIBS)
+$(S4)/%: stage4/%.c stage4/userdb.h makefile
 	@mkdir -p $(dir $@)
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $< -o $@ $(LDLIBS)
 
 $(S4)/seed.img: $(S4_PROGRAMS) stage4/pkg.py $(K64)/stage3 $(U64_ELFS) tools/mk_linux64.py tools/mk_efi_image.py $(wildcard rootfs/etc/*) makefile
-	fakeroot -- python3 -B tools/mk_linux64.py --stage4 $(S4) $@ $(K64)/stage3 $(U64_ELFS)
+	python3 -B tools/mk_linux64.py --stage4 $(S4) $@ $(K64)/stage3 $(U64_ELFS)
+
+# Keep the larger graphics runtime separate from the persistent and USB roots.
+.PHONY: stage4-hyprland-image stage4-hyprland-shm-image run-stage4-hyprland run-stage4-hyprland-shm test-stage4-hyprland test-stage4-aquamarine
+.PHONY: test-stage4-hyprland-shm test-stage4-hyprland-direct test-stage4-kitty
+S4_HYPRLAND_BUILD ?= $(BUILD_DIR)/hypr-src/hyprland-build/Hyprland
+S4_AQUAMARINE_LIB ?= $(BUILD_DIR)/hypr-aquamarine/prefix/lib/libaquamarine.so.15
+S4_HYPRLAND_INPUTS := $(S4_PROGRAMS) stage4/pkg.py $(K64)/stage3 $(U64_ELFS) tools/mk_linux64.py tools/mk_efi_image.py tools/hyprland_runtime.py $(wildcard rootfs/etc/*) makefile
+$(S4)/hyprland.img: $(S4_HYPRLAND_INPUTS)
+	python3 -B tools/mk_linux64.py --stage4 $(S4) --hyprland $@ $(K64)/stage3 $(U64_ELFS)
+stage4-hyprland-image: $(S4)/nvme0n1.img $(S4)/hyprland.img
+$(S4)/hyprland-shm.img: $(S4_HYPRLAND_INPUTS) $(S4_HYPRLAND_BUILD) $(S4_AQUAMARINE_LIB) $(S4)/hyprland-stage4
+	python3 -B tools/mk_linux64.py --stage4 $(S4) --hyprland \
+		--hyprland-build "$(S4_HYPRLAND_BUILD)" --aquamarine-lib "$(S4_AQUAMARINE_LIB)" $@ $(K64)/stage3 $(U64_ELFS)
+stage4-hyprland-shm-image: $(S4)/nvme0n1.img $(S4)/hyprland-shm.img
+run-stage4-hyprland run-stage4-hyprland-shm: RAM64 = 1536
+run-stage4-hyprland: stage4-hyprland-image
+run-stage4-hyprland-shm: stage4-hyprland-shm-image
+run-stage4-hyprland: S4_HYPRLAND_ROOT = $(S4)/hyprland.img
+run-stage4-hyprland-shm: S4_HYPRLAND_ROOT = $(S4)/hyprland-shm.img
+run-stage4-hyprland run-stage4-hyprland-shm:
+	qemu-system-x86_64 $(QEMU64) -cpu max -nic none -drive if=none,id=root,format=raw,snapshot=on,file=$(S4_HYPRLAND_ROOT) \
+		-device nvme,drive=root,serial=akaos -drive if=none,id=esp,format=raw,snapshot=on,file=$(S4)/nvme0n1.img \
+		-device qemu-xhci,id=xhci -device usb-storage,bus=xhci.0,drive=esp,bootindex=1 \
+		-device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
+test-stage4-hyprland: override CMDLINE = init=/sbin/init
+$(S4)/wayland-event-abi: tools/wayland_event_abi.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $< -o $@
+$(S4)/egl-abi: tools/egl_abi.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $< -o $@ -lEGL -lGLESv2
+$(S4)/pty-abi: tools/pty_abi.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $< -o $@ -lutil
+test-stage4-hyprland: stage4-hyprland-image $(S4)/wayland-event-abi $(S4)/egl-abi
+	python3 -B tools/test_stage4.py $(S4) --hyprland-only
+$(S4)/aquamarine-shm: tools/aquamarine_shm.cpp $(S4_AQUAMARINE_LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++26 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+		-isystem "$(dir $(S4_AQUAMARINE_LIB))../include" $$(pkg-config --cflags pixman-1 libdrm) \
+		$< "$(S4_AQUAMARINE_LIB)" $$(pkg-config --libs hyprutils) -o $@
+test-stage4-aquamarine: override CMDLINE = init=/sbin/init
+test-stage4-aquamarine: stage4-hyprland-image $(S4)/aquamarine-shm
+	python3 -B tools/test_stage4.py $(S4) --hyprland-only --aquamarine-lib "$(S4_AQUAMARINE_LIB)"
+test-stage4-hyprland-shm test-stage4-hyprland-direct test-stage4-kitty: override CMDLINE = init=/sbin/init
+test-stage4-hyprland-shm test-stage4-hyprland-direct test-stage4-kitty: stage4-hyprland-shm-image $(S4)/wayland-abi
+test-stage4-kitty: $(S4)/pty-abi
+	python3 -B tools/test_stage4.py $(S4) --hyprland-only --hyprland-graphics kitty
+test-stage4-hyprland-shm:
+	python3 -B tools/test_stage4.py $(S4) --hyprland-only --hyprland-graphics
+test-stage4-hyprland-direct:
+	python3 -B tools/test_stage4.py $(S4) --hyprland-only --hyprland-graphics direct
 
 # Track the effective command line even when only a make variable changed.
 # Both USB layouts use the same options. Keep user input out of shell syntax.
@@ -677,6 +753,9 @@ $(S4_USB_IMAGE): $(S4)/usb0.cmdline $(BUILD_DIR)/kernel64.bin $(EFI_APP) $(K64)/
 		--rootfs $(K64)/rootfs.img --root-partition $(S4)/seed.img
 
 .PHONY: stage4-image stage4-usb-image run-stage4 test-stage4 test-stage4-usb
+$(S4)/credentials: tools/credentials.c makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $< -o $@
 stage4-usb-image: $(S4_USB_IMAGE)
 stage4-image: $(S4)/nvme0n1.img $(S4)/usb0.img $(S4)/seed.img stage4-usb-image
 S4_GRAPHICS ?= -vga std
@@ -688,9 +767,19 @@ run-stage4: $(S4)/nvme0n1.img $(S4)/seed.img
 		-device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
 
 # These regressions require the normal PID 1 and the root for each device.
-test-stage4 test-stage4-usb test-stage4-gl test-panic: override CMDLINE = init=/sbin/init
-test-stage4: stage4-image
+test-stage4 test-stage4-usb test-stage4-gl test-stage4-drm test-panic: override CMDLINE = init=/sbin/init
+$(S4)/wayland-abi: tools/wayland_abi.c include/aka_wm.h include/mouse.h makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $< -o $@
+$(S4)/apps-abi: tools/apps_abi.c makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIE -pie $< -o $@
+test-stage4: stage4-image $(S4)/credentials $(S4)/wayland-abi $(S4)/apps-abi
 	python3 -B tools/test_stage4.py $(S4)
+
+.PHONY: test-stage4-drm
+test-stage4-drm: stage4-image $(S4)/drm-abi
+	python3 -B tools/test_stage4.py $(S4) --drm-only
 
 .PHONY: test-stage4-cmdline
 test-stage4-cmdline: $(BUILD_DIR)/kernel64.bin $(EFI_APP) $(K64)/rootfs.img $(S4)/seed.img
@@ -706,7 +795,7 @@ test-stage4-usb: stage4-usb-image
 # Optional host-backed virtio-gpu path. Plain test-stage4 also runs without EGL.
 S4_RENDER ?= /dev/dri/renderD128
 .PHONY: test-stage4-gl run-stage4-gl
-test-stage4-gl: stage4-image
+test-stage4-gl: stage4-image $(S4)/credentials $(S4)/wayland-abi $(S4)/apps-abi
 	python3 -B tools/test_stage4.py $(S4) --gpu $(S4_RENDER)
 run-stage4-gl: S4_GRAPHICS = -vga none -device virtio-vga-gl -display gtk,gl=on
 run-stage4-gl: run-stage4

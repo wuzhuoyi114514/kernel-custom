@@ -61,6 +61,17 @@ struct ext2_group_desc {
     uint32_t bg_reserved[3];
 } __attribute__((packed));
 
+#ifdef AG_NATIVE64
+#define EXT2_GDT_BLOCKS 4u
+#else
+#define EXT2_GDT_BLOCKS 1u
+#endif
+
+static inline uint32_t ext2_gdt_blocks(const struct ext2_superblock *sb) {
+    uint32_t groups = 1 + (sb->s_blocks_count - 2) / sb->s_blocks_per_group;
+    return 1 + (groups - 1) / (1024 / sizeof(struct ext2_group_desc));
+}
+
 struct ext2_dir_entry_2 {
     uint32_t inode;     // 对应的 Inode 号（如果为 0 表示该项已删除）
     uint16_t rec_len;   // 当前目录项的总长度（用于寻找下一个项的偏移）
@@ -108,7 +119,9 @@ int ext2_write_file(uint32_t inode_num, uint32_t offset, uint32_t size,
 bool ext2_owner(uint32_t, uint16_t, uint16_t, unsigned);
 bool ext2_chmod(uint32_t ino, unsigned mode);
 bool ext2_truncate(uint32_t inode_num);
+bool ext2_resize(uint32_t inode_num, uint32_t size);
 bool ext2_touch(uint32_t ino);
+bool ext2_utime(unsigned ino, unsigned atime, unsigned mtime);
 int ext2_remove(vfs_node_t *parent, const char *name, bool directory);
 int ext2_rename(vfs_node_t *from, const char *old, vfs_node_t *to, const char *name);
 #endif

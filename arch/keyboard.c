@@ -11,6 +11,9 @@
 #include "io.h"
 #include "keyboard.h"
 #include "usb.h"
+#ifdef AG_NATIVE64
+#include <input64.h>
+#endif
 
 static uint32_t ps2_initialized;
 static volatile uint32_t ps2_scancodes;
@@ -109,6 +112,15 @@ uint8_t keyboard_get_leds(void) {
 static volatile int kbd_head = 0;
 static volatile int kbd_tail = 0;
 static char kbd_buffer[KBD_BUF_SIZE];
+
+#ifdef AG_NATIVE64
+void keyboard_reset_console(void) {
+  kbd_tail = kbd_head;
+  g_lshift_down = g_rshift_down = g_lctrl_down = g_rctrl_down = 0;
+  g_lalt_down = g_ralt_down = 0;
+  for (unsigned i = 0; i < 128; ++i) g_key_down[i] = 0;
+}
+#endif
 
 /* Push a character into the keyboard buffer. Returns 0 on success, -1 if full. */
 int keyboard_buffer_push(char c) {
@@ -256,6 +268,12 @@ static void keyboard_process_scancode(uint8_t scancode, struct keyboard_prefix *
     prefix->e0 = 1;
     return;
   }
+#ifdef AG_NATIVE64
+  if (input_key(scancode, prefix->e0, prefix == &usb_prefix)) {
+    prefix->e0 = 0;
+    return;
+  }
+#endif
   if (prefix->e0) {
     prefix->e0 = 0;
     if (!keyboard_parse_modifier(scancode, 1)) keyboard_handle_special(scancode);

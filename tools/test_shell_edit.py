@@ -59,7 +59,7 @@ def main():
 """ + tty[function_end(tty, wait):]
     with tempfile.TemporaryDirectory(prefix="akaos-shell-edit-") as directory:
         temporary = Path(directory)
-        for header in ("fbcon.h", "fb.h", "vga.h", "tty.h"):
+        for header in ("fbcon.h", "terminal.h", "fb.h", "vga.h", "tty.h"):
             shutil.copyfile(REPO / "include" / header, temporary / header)
         (temporary / "production_shell.inc").write_text(
             constants + "\n" + history + reset + "\n" + shell + "\n")

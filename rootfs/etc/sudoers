@@ -1,0 +1,3 @@
+# Supported rules grant all commands to a user or group after authentication.
+root ALL=(ALL:ALL) ALL
+%sudo ALL=(ALL:ALL) ALL

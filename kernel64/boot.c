@@ -51,13 +51,35 @@ void serial_puts(const char *s) {
     while (*s)
         serial_putc(*s++);
 }
-void console_bytes(const char *s, unsigned n) {
-    if (g_fb_ready && !quiet_boot) fbcon_write(s, n);
+static void serial_bytes(const char *s, unsigned n) {
     for (unsigned i = 0; i < n; i++) {
         if (s[i] == '\n') serial_putc('\r');
         serial_putc(s[i]);
     }
 }
+void console_bytes(const char *s, unsigned n) {
+    if (g_fb_ready && !quiet_boot && !display_active()) fbcon_write(s, n);
+    serial_bytes(s, n);
+}
+
+/* Replies belong to the querying program, never the next shell or login. */
+static void terminal_reply(void *owner, unsigned row, unsigned col) {
+    struct process *p = owner;
+    char reply[32];
+    int len = row ? format(reply, sizeof(reply), "\033[%u;%uR", (uint64_t)row, (uint64_t)col)
+                  : format(reply, sizeof(reply), "\033[?6c");
+    if (p->tty_pending + len > sizeof(p->tty_reply)) return;
+    memcpy(p->tty_reply + p->tty_pending, reply, len);
+    p->tty_pending += len;
+    wake(WAIT_INPUT, NULL);
+    wake(WAIT_EVENT, NULL);
+}
+
+void terminal_bytes(struct process *p, const char *s, unsigned n) {
+    if (g_fb_ready && !quiet_boot && !display_active()) fbcon_terminal(s, n, terminal_reply, p);
+    serial_bytes(s, n);
+}
+
 void console_write(const char *s) {
     console_bytes(s, strlen(s));
 }
@@ -128,7 +150,7 @@ void poll_input(void) {
     }
     for (int i = 0; i < 64 && (inb(COM + 5) & 1); i++) {
         char c = inb(COM);
-        keyboard_buffer_push(c == '\r' ? '\n' : c);
+        if (!display_active()) keyboard_buffer_push(c == '\r' ? '\n' : c);
     }
     /* Retry an input syscall periodically for process-context HID hotplug. */
     if (keyboard_pending() || ticks % (HZ / 10) == 0) wake(WAIT_INPUT, NULL);
@@ -189,6 +211,7 @@ _Noreturn void kmain64(uint64_t magic, struct multiboot_info *mb) {
     net_init(true);
     audio_init();
     gpu_init();
+    user_pci_init(mb);
     fs_start(mb, drive);
     cpu_start(mb);
     kernel_lock(&cpus[0]);

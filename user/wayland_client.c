@@ -42,6 +42,9 @@ static bool bind_globals(void) {
     }
     for (unsigned i = 0; i < GLOBAL_COUNT; i++) {
         if (!names[i]) return false;
+#ifdef __x86_64__
+        if (i == OUTPUT) continue;
+#endif
         unsigned request[16] = {REGISTRY, 0, names[i]};
         unsigned n = 3 + put_string(request + 3, globals[i]);
         request[n++] = 1;

@@ -341,7 +341,50 @@ static void test_panic_screen(unsigned w, unsigned h, bool rgb) {
     pitch = sizeof(pixels[0]);
 }
 
+static void query(void *owner, unsigned row, unsigned col) {
+    int *calls = owner;
+    if (!*calls) assert(row == 0 && col == 0);
+    else assert(row == 2 && col == 3);
+    (*calls)++;
+}
+
+static void test_shell_controls(bool rgb) {
+    /* Four columns. Reproduce zsh's full-width padding, fish's probes,
+     * redraws and out-of-band metadata, even across single-byte writes. */
+    const char stream[] =
+        "\033[1m\033[7m%\033[27m\033[m\017   \r \r\033[J"
+        "\033[?2004hA\033[32mB\033[mCD\r\033[2C\033[K\n"
+        "\033]7;file://akaos/home/user\007\033P+q696e646e\033\\\033[0c"
+        "\033]133;A\033\\\033[>4;1mX\bY\342\217\216\033[6n"
+        "\033[9999999999999C\033[1D!\033[?2004l";
+    reset(rgb);
+    fbcon_putc('A');
+    fbcon_set_color(COLOR_GREEN, COLOR_BLACK);
+    fbcon_putc('B');
+    fbcon_reset_color();
+    fbcon_puts("\nY?!");
+    memcpy(snapshot, pixels, sizeof(snapshot));
+    for (int split = 0; split <= 1; split++) {
+        reset(rgb);
+        int calls = 0;
+        if (split) {
+            for (unsigned i = 0; i < sizeof(stream)-1; i++)
+                fbcon_terminal(stream+i, 1, query, &calls);
+        } else fbcon_terminal(stream, sizeof(stream)-1, query, &calls);
+        assert(calls == 2);
+        assert(!memcmp(snapshot, pixels, sizeof(snapshot)));
+        fbcon_set_cursor_visible(true);
+        expect_cursor(3, 1, 0xffffff);
+        fbcon_terminal("\033[?25l", 6, NULL, NULL);
+        assert(!memcmp(snapshot, pixels, sizeof(snapshot)));
+        fbcon_terminal("\033[?25h", 6, NULL, NULL);
+        expect_cursor(3, 1, 0xffffff);
+    }
+}
+
 int main(void) {
+    test_shell_controls(false);
+    test_shell_controls(true);
     test_cursor_preserves_glyphs(false);
     test_cursor_preserves_glyphs(true);
     test_edit_and_wrap();

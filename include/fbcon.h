@@ -15,6 +15,9 @@ void fbcon_init(void);
 void fbcon_clear(void);
 void fbcon_putc(char c);
 void fbcon_puts(const char *s);
+/* Linux TTY output uses VT editing semantics. A zero row requests device attributes. */
+void fbcon_terminal(const char *s, uint32_t length, void (*reply)(void *, unsigned, unsigned),
+                    void *owner);
 void fbcon_write(const char *s, uint32_t length);
 /* Graphics writers relinquish the text shadow until the next clear. */
 void fbcon_invalidate(void);

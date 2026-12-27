@@ -203,7 +203,7 @@ The following instructions apply to the legacy i386 image.
   `include/syscall.h` directly — there is no libc wrapper.
 - **ELF user programs are stripped** after linking (`strip --strip-all`).
 - **The shell** (`user/sh.c`) is a full pipeline-capable shell with built-ins
-  (cd, ls, cat, echo, clear, help, exit) and `|`, `>`, `<`, `2>`, `&`.
+  (cd, ls [-a -l -d], cat, echo, clear, mkdir [-p], help, exit) and `|`, `>`, `<`, `2>`, `&`.
 - **System information:** `ps`, `uname [-a|-s|-r|-m]`, `free`, `uptime` and
   `input` read `/proc/{tasks,version,meminfo,uptime,input}`; `/proc/mounts`
   lists mounts. Native programs install without the `.elf` suffix in `/bin`,

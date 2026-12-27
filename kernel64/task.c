@@ -136,11 +136,18 @@ static int fork_process(struct task *t, struct task **out) {
     p->parent = src->pid;
     p->init_owner = src->pid == 1 ? p->pid : src->init_owner;
     p->linux_abi = src->linux_abi;
+    p->no_new_privs = src->no_new_privs;
     p->pgid = src->pgid;
     p->sid = src->sid;
     p->umask = src->umask;
     p->uid = src->uid;
     p->gid = src->gid;
+    p->ruid = src->ruid;
+    p->rgid = src->rgid;
+    p->suid = src->suid;
+    p->sgid = src->sgid;
+    p->ngroups = src->ngroups;
+    memcpy(p->groups, src->groups, sizeof(p->groups));
     p->login_session = src->login_session;
     memcpy(p->actions, src->actions, sizeof(p->actions));
     child->blocked = t->blocked;
@@ -457,14 +464,14 @@ static long call(struct task *t, struct cpu *cpu) {
         for (unsigned i=0;i<MAX_TASKS;i++) {
             struct task *s=tasks[i];
             if (!s || s->proc->pid!=(int)r->rbx) continue;
-            if (s->proc->pid==1 || (p->uid && p->uid!=s->proc->uid)) return -EACCES;
+            if (s->proc->pid==1 || !may_signal(p,s->proc,9)) return -EACCES;
             exit_group(s,0,9);
             return 0;
         }
         return -3;
     case SYS_POWER:
         if (p->uid || (init_registered && p->pid != 1)) return -EACCES;
-        if (!buffer_sync()) return -EIO;
+        if (!flush_mappings(0, false) || !buffer_sync()) return -EIO;
         if (r->rbx == POWER_REBOOT) {
             outb(0xcf9, 2); outb(0xcf9, 6);
             keyboard_request_reset();
@@ -522,6 +529,9 @@ int dispatch(struct frame *f, uintptr_t cr2) {
             t->runtime++;
             if (!--t->slice && head) c->preemptions++;
         }
+    } else if (f->vector == USER_MSI) {
+        user_pci_interrupt();
+        eoi();
     } else if (f->vector == FLUSH)
         eoi();
     else if (t && ((f->vector == CALL && t->proc->linux_abi) ||

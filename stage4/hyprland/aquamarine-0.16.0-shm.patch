@@ -1,0 +1,344 @@
+--- a/include/aquamarine/allocator/Allocator.hpp
++++ b/include/aquamarine/allocator/Allocator.hpp
+@@ -17,6 +17,7 @@
+     enum eAllocatorType {
+         AQ_ALLOCATOR_TYPE_GBM = 0,
+         AQ_ALLOCATOR_TYPE_DRM_DUMB,
++        AQ_ALLOCATOR_TYPE_SHM,
+     };
+ 
+     class IAllocator {
+--- a/include/aquamarine/backend/Wayland.hpp
++++ b/include/aquamarine/backend/Wayland.hpp
+@@ -156,6 +156,7 @@
+         void initSeat();
+         void initShell();
+         bool initDmabuf();
++        bool shmOnly = false;
+ 
+         //
+         Hyprutils::Memory::CWeakPointer<CBackend>                        backend;
+--- /dev/null
++++ b/src/allocator/Shm.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <aquamarine/allocator/Allocator.hpp>
++#include <hyprutils/memory/WeakPtr.hpp>
++
++namespace Aquamarine {
++    class CShmAllocator final : public IAllocator {
++      public:
++        explicit CShmAllocator(Hyprutils::Memory::CWeakPointer<CBackend> backend) : m_backend(backend) {}
++        Hyprutils::Memory::CSharedPointer<IBuffer> acquire(const SAllocatorBufferParams& params, Hyprutils::Memory::CSharedPointer<CSwapchain>) override;
++        Hyprutils::Memory::CSharedPointer<CBackend> getBackend() override { return m_backend.lock(); }
++        int drmFD() override { return -1; }
++        eAllocatorType type() override { return AQ_ALLOCATOR_TYPE_SHM; }
++
++      private:
++        Hyprutils::Memory::CWeakPointer<CBackend> m_backend;
++    };
++}
+--- /dev/null
++++ b/src/allocator/Shm.cpp
+@@ -0,0 +1,60 @@
++#include "Shm.hpp"
++#include <aquamarine/backend/Backend.hpp>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <cstdint>
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++
++namespace {
++    class CShmBuffer final : public IBuffer {
++      public:
++        explicit CShmBuffer(const SAllocatorBufferParams& params) {
++            size = params.size;
++            m_format = params.format == DRM_FORMAT_INVALID ? DRM_FORMAT_XRGB8888 : params.format;
++            if (!(size.x > 0 && size.x <= 2048 && size.y > 0 && size.y <= 2048) ||
++                (m_format != DRM_FORMAT_XRGB8888 && m_format != DRM_FORMAT_ARGB8888))
++                return;
++            m_stride = static_cast<int>(size.x) * 4;
++            m_len = m_stride * static_cast<int>(size.y);
++            if (m_len <= 0)
++                return;
++            m_fd = memfd_create("aq-output", MFD_CLOEXEC);
++            if (m_fd < 0 || ftruncate(m_fd, m_len) < 0)
++                return;
++            m_data = mmap(nullptr, m_len, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, 0);
++            opaque = m_format == DRM_FORMAT_XRGB8888;
++        }
++
++        ~CShmBuffer() override {
++            events.destroy.emit();
++            if (m_data != MAP_FAILED)
++                munmap(m_data, m_len);
++            if (m_fd >= 0)
++                close(m_fd);
++        }
++
++        eBufferCapability caps() override { return BUFFER_CAPABILITY_DATAPTR; }
++        eBufferType type() override { return BUFFER_TYPE_SHM; }
++        void update(const Hyprutils::Math::CRegion&) override {}
++        bool isSynchronous() override { return true; }
++        bool good() override { return m_data != MAP_FAILED; }
++        SSHMAttrs shm() override { return {.success = good(), .fd = m_fd, .format = m_format, .size = size, .stride = m_stride}; }
++        std::tuple<uint8_t*, uint32_t, size_t> beginDataPtr(uint32_t) override {
++            return {good() ? static_cast<uint8_t*>(m_data) : nullptr, m_format, static_cast<size_t>(m_len)};
++        }
++
++      private:
++        int m_fd = -1;
++        int m_stride = 0;
++        int m_len = 0;
++        uint32_t m_format = DRM_FORMAT_INVALID;
++        void* m_data = MAP_FAILED;
++    };
++}
++
++CSharedPointer<IBuffer> CShmAllocator::acquire(const SAllocatorBufferParams& params, CSharedPointer<CSwapchain>) {
++    auto buffer = makeShared<CShmBuffer>(params);
++    return buffer->good() ? CSharedPointer<IBuffer>(buffer) : nullptr;
++}
+--- /dev/null
++++ b/src/allocator/Stage4Shm.hpp
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include <cstdlib>
++#include <string_view>
++
++inline bool stage4ShmEnabled() {
++    const auto* value = std::getenv("AQ_STAGE4_SHM");
++    return value && std::string_view(value) == "1";
++}
++
++inline bool stage4DirectEnabled() {
++    const auto* value = std::getenv("AQ_STAGE4_DIRECT");
++    return value && std::string_view(value) == "1";
++}
+--- a/src/allocator/Swapchain.cpp
++++ b/src/allocator/Swapchain.cpp
+@@ -52,7 +52,7 @@
+ 
+     options = options_;
+     if (options.format == DRM_FORMAT_INVALID)
+-        options.format = buffers.at(0)->dmabuf().format;
++        options.format = buffers.at(0)->shm().success ? buffers.at(0)->shm().format : buffers.at(0)->dmabuf().format;
+ 
+     allocator->getBackend()->log(AQ_LOG_DEBUG,
+                                  std::format("Swapchain: Reconfigured a swapchain to {} {} of length {}", options.size, fourccToName(options.format), options.length));
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -4,7 +4,10 @@
+ #include <aquamarine/backend/DRM.hpp>
+ #include <aquamarine/backend/Null.hpp>
+ #include <aquamarine/allocator/GBM.hpp>
++#include "../allocator/Shm.hpp"
++#include "../allocator/Stage4Shm.hpp"
+ #include <hyprutils/os/FileDescriptor.hpp>
++#include <algorithm>
+ #include <ranges>
+ #include <sys/timerfd.h>
+ #include <ctime>
+@@ -15,6 +18,10 @@
+ 
+ #include "Logger.hpp"
+ 
++namespace Aquamarine {
++    Hyprutils::Memory::CSharedPointer<IBackendImplementation> createAkaBackend(Hyprutils::Memory::CSharedPointer<CBackend>);
++}
++
+ using namespace Hyprutils::Memory;
+ using namespace Hyprutils::OS;
+ using namespace Aquamarine;
+@@ -37,6 +44,7 @@
+ 
+ static const char* backendTypeToName(eBackendType type) {
+     switch (type) {
++        case AQ_BACKEND_AKA: return "aka-gop";
+         case AQ_BACKEND_DRM: return "drm";
+         case AQ_BACKEND_HEADLESS: return "headless";
+         case AQ_BACKEND_WAYLAND: return "wayland";
+@@ -75,10 +83,14 @@
+     backend->log(AQ_LOG_DEBUG, "Creating an Aquamarine backend!");
+ 
+     for (auto const& b : backends) {
+-        if (b.backendType == AQ_BACKEND_WAYLAND) {
++        if (b.backendType == AQ_BACKEND_WAYLAND && stage4ShmEnabled() && stage4DirectEnabled()) {
++            backend->implementations.emplace_back(createAkaBackend(backend));
++        } else if (b.backendType == AQ_BACKEND_WAYLAND) {
+             auto ref = SP<CWaylandBackend>(new CWaylandBackend(backend));
+             backend->implementations.emplace_back(ref);
+             ref->self = ref;
++        } else if (b.backendType == AQ_BACKEND_DRM && stage4ShmEnabled()) {
++            continue;
+         } else if (b.backendType == AQ_BACKEND_DRM) {
+             auto ref = CDRMBackend::attempt(backend);
+             if (ref.empty()) {
+@@ -137,7 +149,7 @@
+ 
+         if (!ok) {
+             log(AQ_LOG_ERROR, std::format("Requested backend ({}) could not start, enabling fallbacks", backendTypeToName(impl->type())));
+-            if (optionsForType(impl->type()).backendRequestMode == AQ_BACKEND_REQUEST_MANDATORY) {
++            if (impl->type() == AQ_BACKEND_AKA || optionsForType(impl->type()).backendRequestMode == AQ_BACKEND_REQUEST_MANDATORY) {
+                 log(AQ_LOG_CRITICAL, std::format("Requested backend ({}) could not start and it's mandatory, cannot continue!", backendTypeToName(impl->type())));
+                 implementations.clear();
+                 return false;
+@@ -173,6 +185,10 @@
+         }
+     }
+ 
++    if (!primaryAllocator && stage4ShmEnabled() &&
++        std::ranges::any_of(implementations, [](const auto& b) { return b->type() == AQ_BACKEND_WAYLAND || b->type() == AQ_BACKEND_AKA; }))
++        primaryAllocator = makeShared<CShmAllocator>(self);
++
+     if (!primaryAllocator && (implementations.empty() || implementations.at(0)->type() != AQ_BACKEND_NULL)) {
+         log(AQ_LOG_CRITICAL, "Cannot open backend: no allocator available");
+         return false;
+@@ -245,7 +261,7 @@
+ 
+ std::vector<SDRMFormat> Aquamarine::CBackend::getPrimaryRenderFormats() {
+     for (auto const& b : implementations) {
+-        if (b->type() != AQ_BACKEND_DRM && b->type() != AQ_BACKEND_WAYLAND)
++        if (b->type() != AQ_BACKEND_DRM && b->type() != AQ_BACKEND_WAYLAND && b->type() != AQ_BACKEND_AKA)
+             continue;
+ 
+         return b->getRenderFormats();
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -3,6 +3,7 @@
+ #include <wayland.hpp>
+ #include <xdg-shell.hpp>
+ #include "Shared.hpp"
++#include "../allocator/Stage4Shm.hpp"
+ #include "FormatUtils.hpp"
+ #include <chrono>
+ #include <cstring>
+@@ -97,6 +98,7 @@
+ bool Aquamarine::CWaylandBackend::start() {
+     backend->log(AQ_LOG_DEBUG, "Starting the Wayland backend!");
+ 
++    shmOnly = stage4ShmEnabled();
+     waylandState.display = wl_display_connect(nullptr);
+ 
+     if (!waylandState.display) {
+@@ -118,19 +120,19 @@
+ 
+         if (NAME == "wl_seat") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 9, id)));
+-            waylandState.seat = makeShared<CCWlSeat>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_seat_interface, 9));
++            waylandState.seat = makeShared<CCWlSeat>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_seat_interface, std::min(version, 9U)));
+             initSeat();
+         } else if (NAME == "xdg_wm_base") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 6, id)));
+-            waylandState.xdg = makeShared<CCXdgWmBase>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &xdg_wm_base_interface, 6));
++            waylandState.xdg = makeShared<CCXdgWmBase>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &xdg_wm_base_interface, std::min(version, 6U)));
+             initShell();
+         } else if (NAME == "wl_compositor") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 6, id)));
+-            waylandState.compositor = makeShared<CCWlCompositor>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_compositor_interface, 6));
++            waylandState.compositor = makeShared<CCWlCompositor>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_compositor_interface, std::min(version, 6U)));
+         } else if (NAME == "wl_shm") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 1, id)));
+             waylandState.shm = makeShared<CCWlShm>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_shm_interface, 1));
+-        } else if (NAME == "zwp_linux_dmabuf_v1") {
++        } else if (NAME == "zwp_linux_dmabuf_v1" && !shmOnly && version >= 4) {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 4, id)));
+             waylandState.dmabuf =
+                 makeShared<CCZwpLinuxDmabufV1>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &zwp_linux_dmabuf_v1_interface, 4));
+@@ -144,14 +146,16 @@
+ 
+     wl_display_roundtrip(waylandState.display);
+ 
+-    if (!waylandState.xdg || !waylandState.compositor || !waylandState.seat || !waylandState.dmabuf || waylandState.dmabufFailed || !waylandState.shm) {
++    if (!waylandState.xdg || !waylandState.compositor || !waylandState.seat || (!shmOnly && (!waylandState.dmabuf || waylandState.dmabufFailed)) || !waylandState.shm) {
+         backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: Missing protocols");
+         return false;
+     }
+ 
+-    dispatchEvents();
+-
+-    createOutput();
++    if (wl_display_roundtrip(waylandState.display) < 0)
++        return false;
++
++    if (!createOutput())
++        return false;
+ 
+     return true;
+ }
+@@ -475,6 +479,8 @@
+ }
+ 
+ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getRenderFormats() {
++    if (shmOnly)
++        return {{.drmFormat = DRM_FORMAT_XRGB8888, .modifiers = {DRM_FORMAT_MOD_LINEAR}}};
+     return dmabufFormats;
+ }
+ 
+@@ -553,9 +559,8 @@
+     waylandState.xdgToplevel->setConfigure([this](CCXdgToplevel* r, int32_t w, int32_t h, wl_array* arr) {
+         backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure toplevel with {}x{}", name, w, h));
+         if (w == 0 || h == 0) {
+-            backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: w/h is 0, sending default hardcoded 1280x720", name));
+-            w = 1280;
+-            h = 720;
++            w = backend->shmOnly ? 800 : 1280;
++            h = backend->shmOnly ? 560 : 720;
+         }
+         // The following xdg_surface.configure completes and acknowledges this size.
+         waylandState.pendingSize = {w, h};
+@@ -704,7 +709,10 @@
+     wlBuffer->pendingRelease = true;
+ 
+     waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
+-    waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++    if (wl_proxy_get_version(waylandState.surface->resource()) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION)
++        waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++    else
++        waylandState.surface->sendDamage(0, 0, INT32_MAX, INT32_MAX);
+ 
+     // Register the next wl_surface.frame callback as part of this commit's pending state,
+     // but only if one isn't already pending. A consumer that commits twice in quick
+@@ -778,6 +786,8 @@
+ }
+ 
+ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
++    if (backend->shmOnly)
++        return false;
+     if (!cursorState.cursorSurface)
+         cursorState.cursorSurface = makeShared<CCWlSurface>(backend->waylandState.compositor->sendCreateSurface());
+ 
+@@ -896,6 +906,19 @@
+ }
+ 
+ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : buffer(buffer_), backend(backend_) {
++    if (const auto attrs = buffer->shm(); attrs.success && attrs.fd >= 0) {
++        auto pool = makeShared<CCWlShmPool>(backend->waylandState.shm->sendCreatePool(attrs.fd, attrs.stride * attrs.size.y));
++        if (!pool->resource())
++            return;
++        waylandState.buffer = makeShared<CCWlBuffer>(pool->sendCreateBuffer(attrs.offset, attrs.size.x, attrs.size.y, attrs.stride, shmFormatFromDRM(attrs.format)));
++        pool->sendDestroy();
++        if (good())
++            waylandState.buffer->setRelease([this](CCWlBuffer* r) { pendingRelease = false; });
++        return;
++    }
++    if (!backend->waylandState.dmabuf)
++        return;
++
+     auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
+ 
+     if (!params) {
+--- a/include/aquamarine/backend/Backend.hpp
++++ b/include/aquamarine/backend/Backend.hpp
+@@ -28,6 +28,7 @@
+         AQ_BACKEND_DRM,
+         AQ_BACKEND_HEADLESS,
+         AQ_BACKEND_NULL,
++        AQ_BACKEND_AKA,
+     };
+ 
+     enum eBackendGPUDriver : uint32_t {

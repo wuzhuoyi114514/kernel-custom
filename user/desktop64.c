@@ -5,12 +5,13 @@
 #include <thread64.h>
 #include <sys/wait.h>
 
-enum { APPS=3, BAR=30 };
+enum { APPS=3, WINDOWS=8, BAR=30 };
 static const char *const labels[APPS]={"Terminal","Files","Notes"};
 static const unsigned accent[APPS]={0x68e1c6,0x80baff,0xffc18b};
-static struct client clients[APPS];
-static int focus=-1,listener,children[APPS],order[APPS]={0,1,2};
+static struct client clients[WINDOWS];
+static int focus=-1,listener,children[APPS],order[WINDOWS];
 static char **environment;
+static char *display_environment[260];
 static int mx,my,buttons,drag=-1,offx,offy;
 static bool repaint=true,accelerated;
 static uint32_t *background;
@@ -26,13 +27,13 @@ static void select_window(int index) {
     if (index>=0) {
         clients[index].minimized=false;
         int i=0;
-        while (i<APPS && order[i]!=index) i++;
-        if (i<APPS) {
-            for (;i<APPS-1;i++) order[i]=order[i+1];
-            order[APPS-1]=index;
+        while (i<WINDOWS && order[i]!=index) i++;
+        if (i<WINDOWS) {
+            for (;i<WINDOWS-1;i++) order[i]=order[i+1];
+            order[WINDOWS-1]=index;
         }
     }
-    for (int i=0;i<APPS;i++) {
+    for (int i=0;i<WINDOWS;i++) {
         struct client *c=&clients[i];
         if (!c->keyboard || c->input.fd<0 || !c->surface) continue;
         bool next=i==index && visible(i);
@@ -45,18 +46,18 @@ static void select_window(int index) {
     }
 }
 static void next_window(void) {
-    for (int i=APPS-1;i>=0;i--) if (visible(order[i])) {select_window(order[i]);return;}
+    for (int i=WINDOWS-1;i>=0;i--) if (visible(order[i])) {select_window(order[i]);return;}
     select_window(-1);
 }
 static void start_app(int id) {
-    for (int i=0;i<APPS;i++) if (clients[i].mapped && app_id(&clients[i])==id) {
+    for (int i=0;i<WINDOWS;i++) if (clients[i].mapped && app_id(&clients[i])==id) {
         select_window(i);return;
     }
     if (children[id]>0) return;
     int pid=sys_fork();
     if (!pid) {
         sys_close(listener);
-        for (int i=0;i<APPS;i++) if (clients[i].input.fd>=0) sys_close(clients[i].input.fd);
+        for (int i=0;i<WINDOWS;i++) if (clients[i].input.fd>=0) sys_close(clients[i].input.fd);
         char *args[]={"/usr/bin/wayland_client",(char*)labels[id],NULL};
         sys_execve(args[0],args,environment);sys_exit(1);
     }
@@ -72,7 +73,7 @@ static void disconnect_window(int i) {
 }
 static void key_event(int key) {
     if (key=='\t') {
-        for (int j=0;j<APPS;j++) if (visible(order[j])) {select_window(order[j]);break;}
+        for (int j=0;j<WINDOWS;j++) if (visible(order[j])) {select_window(order[j]);break;}
         return;
     }
     if (!visible(focus)) return;
@@ -91,7 +92,7 @@ static void key_event(int key) {
     }
 }
 static int hit_test(void) {
-    for (int j=APPS-1;j>=0;j--) {
+    for (int j=WINDOWS-1;j>=0;j--) {
         int i=order[j];struct client *c=&clients[i];
         if (visible(i) && mx>=c->x && mx<c->x+c->width && my>=c->y && my<c->y+BAR+c->height) return i;
     }
@@ -106,8 +107,8 @@ static bool mouse_event(struct mouse_event m) {
     int hit=hit_test();
     if (drag>=0) {
         struct client *c=&clients[drag];
-        c->x=clamp(mx-offx,3,screen.width-c->width-3);
-        c->y=clamp(my-offy,42,screen.height-c->height-BAR-74);
+        c->x=clamp(mx-offx,3,clamp(screen.width-c->width-3,3,screen.width));
+        c->y=clamp(my-offy,42,clamp(screen.height-c->height-BAR-74,42,screen.height));
         hit=-1;
     } else if (press && my<36 && mx>=screen.width-75) return false;
     else if (press && my>=screen.height-62 && my<screen.height-12) {
@@ -123,18 +124,21 @@ static bool mouse_event(struct mouse_event m) {
             else {drag=hit;offx=mx-c->x;offy=my-c->y;}
         }
     }
-    for (int i=0;i<APPS;i++) {
+    for (int i=0;i<WINDOWS;i++) {
         struct client *c=&clients[i];
         if (!c->pointer || c->input.fd<0) continue;
         int fd=c->input.fd;unsigned id=c->pointer;
         bool inside=hit==i && visible(i) && my>=c->y+BAR;
+        bool sent=inside!=c->hovered;
         if (inside) {
             unsigned x=(mx-c->x)*256,y=(my-c->y-BAR)*256;
             if (!c->hovered) SEND(fd,id,0,++serial,c->surface,x,y);
             if (m.dx || m.dy) SEND(fd,id,2,now_ms(),x,y);
             for (int b=0;b<3;b++) if (changed&(1<<b)) SEND(fd,id,3,++serial,now_ms(),272+b,(buttons>>b)&1);
             if (m.wheel) SEND(fd,id,4,now_ms(),0,-m.wheel*2560);
+            sent=sent || m.dx || m.dy || (changed&7) || m.wheel;
         } else if (c->hovered) SEND(fd,id,1,++serial,c->surface);
+        if (sent && c->pointer_version>=5) SEND(fd,id,5);
         c->hovered=inside;
     }
     repaint=true;return true;
@@ -166,7 +170,19 @@ static void draw_window(int index) {
     text(x+28,y+11,c->title,1,0xffffff);
     text(x+w-46,y+9,"_",1,0xdde9f6);text(x+w-19,y+11,"X",1,0xffac9e);
     for (int row=clamp(top-y-BAR,0,h);row<h && row+y+BAR<bottom;row++)
-        memcpy(pixels+(row+y+BAR-top)*right+x,c->image+row*w,w*4);
+        for (int col=0;col<w && x+col<right;col++) {
+            unsigned src=c->image[row*w+col],alpha=src>>24;
+            unsigned *dst=pixels+(row+y+BAR-top)*right+x+col;
+            if (alpha==255) *dst=src&0xffffff;
+            else if (alpha) {
+                unsigned rgb=0;
+                for (unsigned shift=0;shift<=16;shift+=8) {
+                    unsigned value=((src>>shift)&255)+(((*dst>>shift)&255)*(255-alpha)+127)/255;
+                    rgb|=(value>255?255:value)<<shift;
+                }
+                *dst=rgb;
+            }
+        }
 }
 static bool render_desktop(void) {
     int w=screen.width,h=screen.height;left=0;right=w;
@@ -180,7 +196,7 @@ static bool render_desktop(void) {
         center(w/2,14,clock_text,1,0xffffff);
         if (w>700) text(w-285,14,"Tab  Switch     Esc  Shell",1,0xb7c7de);
         text(w-63,14,"Exit",1,0xffc18b);
-        for (int i=0;i<APPS;i++) draw_window(order[i]);
+        for (int i=0;i<WINDOWS;i++) draw_window(order[i]);
         int x=w/2-174,y=h-62;
         panel(x-6,y-5,360,56,0x16223a);
         for (int i=0;i<APPS;i++,x+=116) {
@@ -212,8 +228,9 @@ static bool serve_desktop(void) {
             else if (!mouse_event(m)) return true;
         }
         int mapped=0;
-        for (int i=0;i<APPS;i++) {
+        for (int i=0;i<APPS;i++)
             if (children[i]>0 && sys_waitpid(children[i],NULL,WNOHANG)>0) {children[i]=0;repaint=true;}
+        for (int i=0;i<WINDOWS;i++) {
             struct client *c=&clients[i];
             if (c->input.fd<0) {
                 int fd=accept(listener,NULL,NULL);
@@ -224,13 +241,12 @@ static bool serve_desktop(void) {
             if (!serve(c)) {disconnect_window(i);continue;}
             if (c->mapped && !was) {
                 int id=app_id(c);
-                if (id<0) {disconnect_window(i);continue;}
-                c->x=clamp(screen.width/2+(id==0?-375:id==1?40:-130),4,screen.width-c->width-4);
-                c->y=clamp(screen.height/2+(id==2?4:id==1?-265:-202),43,screen.height-c->height-BAR-76);
+                c->x=clamp(screen.width/2+(id==0?-375:id==1?40:-130),4,clamp(screen.width-c->width-4,4,screen.width));
+                c->y=clamp(screen.height/2+(id==2?4:id==1?-265:-202),43,clamp(screen.height-c->height-BAR-76,43,screen.height));
                 select_window(i);
             }
             if (c->dirty) {repaint=true;c->dirty=false;}
-            mapped+=c->mapped;
+            mapped+=c->mapped && app_id(c)>=0;
         }
         unsigned now=now_ms();
         if (now-last_clock>=1000) {
@@ -242,13 +258,9 @@ static bool serve_desktop(void) {
         }
         if (repaint && now-last>=40) {
             if (!announced && mapped==APPS) {
-                for (int i=0;i<APPS;i++) if (app_id(&clients[i])==2) select_window(i);
+                for (int i=0;i<WINDOWS;i++) if (app_id(&clients[i])==2) select_window(i);
             }
             if (!render_desktop()) return false;
-            for (int i=0;i<APPS;i++) {
-                struct client *c=&clients[i];
-                if (c->mapped && c->frame && (!SEND(c->input.fd,c->frame,0,now) || !delete_id(c,&c->frame))) disconnect_window(i);
-            }
             if (!announced && mapped==APPS) {
                 /* Serial also serves as the textual system log. Redraw the
                  * area touched by the console on the next frame. */
@@ -257,21 +269,34 @@ static bool serve_desktop(void) {
             }
             last=now;
         }
+        for (int i=0;i<WINDOWS;i++) {
+            struct client *c=&clients[i];
+            if (!repaint && c->mapped && c->frame &&
+                (!SEND(c->input.fd,c->frame,0,now) || !delete_id(c,&c->frame))) disconnect_window(i);
+        }
         nanosleep(&(struct timespec){0,10000000},NULL);
     }
 }
 int main(int argc,char **argv,char **envp) {
-    (void)argc;(void)argv;environment=envp;
+    (void)argc;(void)argv;
+    unsigned count=0;
+    for (unsigned i=0;envp && envp[i] && count<256;i++)
+        if (strncmp(envp[i],"WAYLAND_DISPLAY=",16) && strncmp(envp[i],"XDG_RUNTIME_DIR=",16))
+            display_environment[count++]=envp[i];
+    display_environment[count++]="WAYLAND_DISPLAY=/tmp/wayland-compositor-0";
+    display_environment[count++]="XDG_RUNTIME_DIR=/tmp";
+    environment=display_environment;
     if (sys_wm_info(&screen) || screen.width<480 || screen.height<380 || screen.width>4096 || screen.height>2160) return 1;
     listener=socket(AF_UNIX,SOCK_STREAM,0);
-    if (listener<0 || bind(listener,(const struct sockaddr *)&display_addr,sizeof(display_addr)) || listen(listener,APPS)) return 1;
-    for (int i=0;i<APPS;i++) clients[i].input.fd=-1;
+    if (listener<0 || bind(listener,(const struct sockaddr *)&display_addr,sizeof(display_addr)) || listen(listener,WINDOWS)) return 1;
+    for (int i=0;i<WINDOWS;i++) {clients[i].input.fd=-1;order[i]=i;}
+    output_width=screen.width;output_height=screen.height;
     mx=screen.width/2;my=screen.height/2;
     prepare_background();
     for (int i=0;i<APPS;i++) start_app(i);
     bool ok=serve_desktop();
     sys_close(listener);
-    for (int i=0;i<APPS;i++) if (clients[i].input.fd>=0 && clients[i].toplevel) SEND(clients[i].input.fd,clients[i].toplevel,1);
+    for (int i=0;i<WINDOWS;i++) if (clients[i].input.fd>=0 && clients[i].toplevel) SEND(clients[i].input.fd,clients[i].toplevel,1);
     unsigned start=now_ms();
     for (int i=0;i<APPS;i++) if (children[i]>0) {
         while (!sys_waitpid(children[i],NULL,WNOHANG)) {
@@ -279,5 +304,7 @@ int main(int argc,char **argv,char **envp) {
             sys_yield();
         }
     }
+    for (int i=0;i<WINDOWS;i++) disconnect_window(i);
+    if (background && background!=MAP_FAILED) munmap(background,screen.width*screen.height*4);
     sys_clear();message("desktop closed\n");return !ok;
 }

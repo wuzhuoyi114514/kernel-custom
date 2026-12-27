@@ -38,7 +38,7 @@ struct mbr_sector {
 
  
 
-/* The block cache holds 1 KiB lines and the primary GDT occupies one block.
+/* The block cache holds 1 KiB lines and each kernel bounds its GDT storage.
  * Reject other layouts before putting any of their metadata in the cache. */
 static bool supported_root(const struct ext2_superblock *sb) {
     if (sb->s_magic != 0xef53 || sb->s_log_block_size || sb->s_first_data_block != 1 ||
@@ -49,7 +49,8 @@ static bool supported_root(const struct ext2_superblock *sb) {
         sb->s_inodes_per_group > 8192 || sb->s_inodes_per_group % 8 ||
         sb->s_blocks_count < 4 || sb->s_inodes_count < 11) return false;
     uint32_t groups = 1 + (sb->s_blocks_count - 2) / sb->s_blocks_per_group;
-    return groups <= 1024 / sizeof(struct ext2_group_desc) &&
+    return ext2_gdt_blocks(sb) <= EXT2_GDT_BLOCKS &&
+           2 + ext2_gdt_blocks(sb) <= sb->s_blocks_count &&
            sb->s_inodes_count <= groups * sb->s_inodes_per_group;
 }
 

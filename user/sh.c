@@ -7,6 +7,7 @@
 
 #define MAX_ENV 32
 #define ENV_SIZE 256
+#define IS_DIR(s) (((s).st_mode & 0170000) == 0040000)
 
 static int last_status, exiting, last_background, interactive;
 static int interrupted, foreground;
@@ -183,19 +184,72 @@ static int copy_file(const char *path) {
     return failed;
 }
 
+#define LS_LONG 1
+#define LS_ALL  2
+#define LS_DIR  4
+static unsigned ls_options;
+static int mode_line(const char *name, const struct stat *info) {
+    char mode[11];
+    mode[0] = IS_DIR(*info) ? 'd' : '-';
+    for (int i = 0; i < 9; i++)
+        mode[i + 1] = info->st_mode & (0400u >> i) ? "rwxrwxrwx"[i] : '-';
+    mode[10] = 0;
+    return printf("%s %d %s\n", mode, (int)info->st_size, name) < 0;
+}
 static int list_directory(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return error(path, "cannot open");
-    struct dirent entry;
-    int count;
-    while ((count = getdents(fd, &entry, sizeof(entry))) > 0) {
-        if (*entry.d_name) printf("%s  ", entry.d_name);
+    struct stat info;
+    if (sys_stat(path, &info)) return error(path, "cannot access");
+    if (!(ls_options & LS_DIR) && IS_DIR(info)) {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) return error(path, "cannot open");
+        struct dirent entry;
+        int count, first = 1, failed = 0;
+        while ((count = getdents(fd, &entry, sizeof(entry))) > 0) {
+            if (!*entry.d_name || (!(ls_options & LS_ALL) && entry.d_name[0] == '.')) continue;
+            if (!(ls_options & LS_LONG)) {
+                if (printf("%s%s", first ? "" : "  ", entry.d_name) < 0) failed = 1;
+                first = 0;
+                continue;
+            }
+            char child[256];
+            int len = strlen(path), slash = len && path[len - 1] != '/';
+            if (len + slash + strlen(entry.d_name) >= (int)sizeof child) {
+                failed = error(entry.d_name, "path too long");
+                continue;
+            }
+            memcpy(child, path, len);
+            if (slash) child[len++] = '/';
+            strcpy(child + len, entry.d_name);
+            struct stat child_info;
+            if (sys_stat(child, &child_info)) failed = error(child, "cannot access");
+            else failed |= mode_line(entry.d_name, &child_info);
+        }
+        close(fd);
+        if (count < 0) return error(path, "cannot list directory");
+        if (!(ls_options & LS_LONG) && putchar('\n') == EOF) failed = 1;
+        return failed;
     }
-    close(fd);
-    if (count < 0) return error(path, "cannot list directory");
-    return putchar('\n') == EOF;
+    return (ls_options & LS_LONG ? mode_line(path, &info) : puts(path) == EOF) ? 1 : 0;
 }
 
+static int make_paths(const char *path) {
+    char buffer[256];
+    int len = strlen(path);
+    if (!len || len >= (int)sizeof buffer) return error(path, "path too long");
+    memcpy(buffer, path, len + 1);
+    for (int i = 1; i <= len; i++) {
+        if (buffer[i] && buffer[i] != '/') continue;
+        char saved = buffer[i];
+        buffer[i] = 0;
+        struct stat info;
+        if (sys_mkdir(buffer) < 0 && (sys_stat(buffer, &info) || !IS_DIR(info))) {
+            buffer[i] = saved;
+            return error(path, "cannot create directory");
+        }
+        buffer[i] = saved;
+    }
+    return 0;
+}
 static int is_builtin(const char *name) {
     for (int index = 0; builtins[index]; index++)
         if (!strcmp(name, builtins[index])) return 1;
@@ -351,8 +405,36 @@ static int builtin(struct command *cmd) {
             if (*environment[index] && (exported[index] || !strcmp(name, "set"))) puts(environment[index]);
         return 0;
     }
+    if (!strcmp(name, "ls")) {
+        int index = 1;
+        ls_options = 0;
+        for (; index < cmd->argc && args[index][0] == '-' && args[index][1]; index++)
+            for (const char *p = args[index] + 1; *p; p++) {
+                if (*p == 'a') ls_options |= LS_ALL;
+                else if (*p == 'l') ls_options |= LS_LONG;
+                else if (*p == 'd') ls_options |= LS_DIR;
+                else if (*p != '1' && *p != 'F') return error(name, "invalid option");
+            }
+        if (index == cmd->argc) return list_directory(".");
+        int failed = 0;
+        for (; index < cmd->argc; index++) failed |= list_directory(args[index]);
+        return failed;
+    }
+    if (!strcmp(name, "mkdir")) {
+        int index = 1, parents = 0;
+        for (; index < cmd->argc && args[index][0] == '-' && args[index][1]; index++)
+            for (const char *p = args[index] + 1; *p; p++)
+                if (*p == 'p') parents = 1;
+                else return error(name, "invalid option");
+        if (index == cmd->argc) return error(name, "missing argument");
+        int failed = 0;
+        for (; index < cmd->argc; index++) {
+            if (parents) failed |= make_paths(args[index]);
+            else if (sys_mkdir(args[index]) < 0) failed = error(args[index], "cannot create directory");
+        }
+        return failed;
+    }
     if (!strcmp(name, "cat") && !args[1]) return copy_file(NULL);
-    if (!strcmp(name, "ls") && !args[1]) return list_directory(".");
     if (!args[1]) return error(name, "missing argument");
     int failed = 0;
     for (int index = 1; index < cmd->argc; index++) {
@@ -360,10 +442,6 @@ static int builtin(struct command *cmd) {
         if (!strcmp(name, "cat")) {
             failed |= copy_file(arg);
             if (interrupted) return 130;
-        }
-        else if (!strcmp(name, "ls")) failed |= list_directory(arg);
-        else if (!strcmp(name, "mkdir")) {
-            if (sys_mkdir(arg) < 0) failed = error(arg, "cannot create directory");
         } else failed |= set_variable(arg, !strcmp(name, "unset") ? UNSET : EXPORT);
     }
     return failed;

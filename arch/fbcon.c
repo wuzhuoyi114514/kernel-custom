@@ -1,5 +1,6 @@
 #include "fbcon.h"
 #include "fb.h"
+#include "terminal.h"
 #include "vga.h"      /* 16-color constants */
 #include <string.h>
 
@@ -125,6 +126,7 @@ static const uint32_t g_vga_rgb[16] = {
   0x00FFFFFF, /*15 white   */
 };
 
+static struct terminal vt;
 static int g_col = 0;
 static int g_row = 0;
 static uint8_t g_fg = COLOR_WHITE;
@@ -218,14 +220,17 @@ static uint16_t make_cell(char c) {
            ((uint16_t)(g_bg & 15u) << 12);
 }
 
-static void fbcon_draw_cell(int col, int row, char c) {
-    uint16_t cell = make_cell(c);
+static void fbcon_store(int col, int row, uint16_t cell) {
     if (g_shadow) {
         g_cells[(g_top + (unsigned)row) % (unsigned)fbcon_rows()][col] = cell;
         mark_dirty((unsigned)col, (unsigned)row, (unsigned)col + 1u, (unsigned)row + 1u);
     } else {
         fbcon_render_cell(col, row, cell);
     }
+}
+
+static void fbcon_draw_cell(int col, int row, char c) {
+    fbcon_store(col, row, make_cell(c));
 }
 
 static void fill_rows(int start, int height, uint32_t left, uint32_t right, uint8_t bg) {
@@ -283,7 +288,12 @@ static void fbcon_scroll(void) {
     fill_rows(last, h, 0, width, g_bg);
 }
 
+static void reset_terminal(void) {
+    vt = (struct terminal){.fg = COLOR_WHITE, .draw = fbcon_store, .scroll = fbcon_scroll};
+}
+
 void fbcon_init(void) {
+    reset_terminal();
     g_col = 0;
     g_row = 0;
     g_fg = COLOR_WHITE;
@@ -295,6 +305,7 @@ void fbcon_init(void) {
 }
 
 void fbcon_clear(void) {
+    reset_terminal();
     fbcon_hide_cursor();
     if (g_fb_ready) {
         fill_rows(0, (int)fb_get_height(), 0, fb_get_width(), g_bg);
@@ -330,6 +341,7 @@ void fbcon_reset_color(void) {
 
 int fbcon_move_cursor(unsigned col, unsigned row) {
     if (!g_fb_ready || col >= (unsigned)fbcon_cols() || row >= (unsigned)fbcon_rows()) return -1;
+    vt.wrap = false;
     g_col = col;
     g_row = row;
     fbcon_update_cursor();
@@ -339,7 +351,7 @@ int fbcon_move_cursor(unsigned col, unsigned row) {
 void fbcon_update_cursor(void) {
     fbcon_hide_cursor();
     fbcon_flush();
-    if (!g_cursor_visible || !g_fb_ready ||
+    if (!g_cursor_visible || vt.hidden || !g_fb_ready ||
         fbcon_cols() == 0 || fbcon_rows() == 0) return;
     g_cursor_x = g_col * FBCON_FONT_W;
     g_cursor_y = (g_row + 1) * FBCON_FONT_H - CURSOR_HEIGHT;
@@ -397,9 +409,27 @@ static void fbcon_process_char(char c) {
     }
 }
 
+void fbcon_terminal(const char *s, uint32_t length, void (*reply)(void *, unsigned, unsigned),
+                    void *owner) {
+    if (!g_fb_ready || !fbcon_cols() || !fbcon_rows()) return;
+    fbcon_hide_cursor();
+    vt.cols = fbcon_cols();
+    vt.rows = fbcon_rows();
+    vt.x = g_col;
+    vt.y = g_row;
+    vt.reply = reply;
+    vt.owner = owner;
+    for (uint32_t i = 0; i < length; i++) vt_byte(&vt, s[i]);
+    vt.owner = NULL;
+    g_col = vt.x;
+    g_row = vt.y;
+    fbcon_update_cursor();
+}
+
 void fbcon_write(const char *s, uint32_t length) {
     if (!s || !length || !g_fb_ready) return;
     fbcon_hide_cursor();
+    reset_terminal();
     for (uint32_t i = 0; i < length; i++) fbcon_process_char(s[i]);
     fbcon_update_cursor();
 }

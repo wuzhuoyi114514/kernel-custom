@@ -162,6 +162,11 @@ static long sigreturn(struct task *t) {
                              c->sp,      0x1b};
     return c->ax;
 }
+bool may_signal(const struct process *from, const struct process *to, int sig) {
+    return !from->uid || from->ruid == to->ruid || from->ruid == to->suid ||
+           from->uid == to->ruid || from->uid == to->suid ||
+           (sig == 18 && from->sid == to->sid);
+}
 static int kill_linux(struct task *t) {
     struct frame *r = &t->regs;
     bool group = r->rax == LX_kill, exact = r->rax == LX_tgkill;
@@ -178,14 +183,14 @@ static int kill_linux(struct task *t) {
                 (id < -1 && (unsigned)p->pgid != 0u - (unsigned)id) ||
                 (id == -1 && (p->pid == 1 || p == t->proc)))
                 continue;
-            if (t->proc->uid && p->uid != t->proc->uid) {
+            if (!may_signal(t->proc, p, sig)) {
                 if (result) result = -1;
                 continue;
             }
             if (sig) notify_process(p->pid, sig, t->proc->pid);
         } else {
             if (s->tid != id || (exact && p->pid != (int)r->rdi)) continue;
-            if (t->proc->uid && p->uid != t->proc->uid) return -1;
+            if (!may_signal(t->proc, p, sig)) return -EPERM;
             if (sig) send_signal(s, sig, t->proc->pid);
         }
         result = 0;

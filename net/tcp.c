@@ -117,6 +117,7 @@ static void passive_open(struct net_socket *listener, struct endpoint local, str
     struct net_socket *child;
     if (count >= listener->tcp.backlog || net_open(SOCK_STREAM, IPPROTO_TCP, &child)) return;
     child->local = local;
+    child->reuse = listener->reuse;
     child->peer = peer;
     child->state = SYN_RECEIVED;
     child->tcp.listener = listener;

@@ -4,6 +4,7 @@
 extern int errno;
 
 #define ENOENT  2
+#define EPERM   1
 #define EINTR   4
 #define EIO     5
 #define E2BIG   7
@@ -22,10 +23,13 @@ extern int errno;
 #define EISDIR  21
 #define EINVAL  22
 #define ENOTTY  25
+#define ENOLCK  37
 #define ENOSYS  38
+#define ENAMETOOLONG 36
 #define ENOTEMPTY 39
 #define ENFILE  23
 #define EMFILE  24
+#define EFBIG   27
 #define ENOSPC  28
 #define ESPIPE  29
 #define EROFS   30

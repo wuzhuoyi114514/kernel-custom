@@ -16,6 +16,7 @@ struct net_socket {
     struct endpoint local, peer;
     enum state state;
     int error;
+    bool reuse;
     unsigned queued;
     union {
         struct { struct datagram packets[QUEUE]; unsigned first; } udp;

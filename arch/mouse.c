@@ -2,6 +2,9 @@
 #include "io.h"
 #include "debug.h"
 #include "usb.h"
+#ifdef AG_NATIVE64
+#include <input64.h>
+#endif
 
 static struct {
     uint8_t packet[3];
@@ -30,7 +33,16 @@ static int mouse_command(uint8_t cmd) {
     return inb(0x60) == 0xFA;
 }
 
-static void mouse_push_event(int dx, int dy, int wheel, uint8_t buttons) {
+#ifdef AG_NATIVE64
+void mouse_reset_console(void) { mouse.tail = mouse.head; }
+#endif
+
+static void mouse_push_event(int dx, int dy, int wheel, uint8_t buttons, int usb) {
+#ifdef AG_NATIVE64
+    if (input_mouse(dx, dy, wheel, buttons, usb)) return;
+#else
+    (void)usb;
+#endif
     int next = (mouse.head + 1) % MOUSE_BUF_SIZE;
     if (next != mouse.tail) {
         mouse.events[mouse.head].dx = dx;
@@ -78,11 +90,11 @@ int mouse_event_pop(struct mouse_event *ev) {
 
 /* Allow USB HID devices to inject mouse deltas into the same event queue. */
 void mouse_feed_event(int dx, int dy, uint8_t buttons) {
-    mouse_push_event(dx, dy, 0, buttons);
+    mouse_push_event(dx, dy, 0, buttons, 1);
 }
 
 void mouse_feed_event_ex(int dx, int dy, int wheel, uint8_t buttons) {
-    mouse_push_event(dx, dy, wheel, buttons);
+    mouse_push_event(dx, dy, wheel, buttons, 1);
 }
 
 void mouse_handler(void) {
@@ -116,6 +128,6 @@ void mouse_handler(void) {
         /* Overflow makes displacement unusable; still deliver button changes. */
         if (mouse.packet[0] & 0xC0) dx = dy = 0;
 
-        mouse_push_event(dx, dy, 0, btns);
+        mouse_push_event(dx, dy, 0, btns, 0);
     }
 }

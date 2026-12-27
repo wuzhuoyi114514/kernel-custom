@@ -92,10 +92,12 @@ class QMP:
         special = {" ": ["spc"], ".": ["dot"], "-": ["minus"],
                    "'": ["apostrophe"], '"': ["shift", "apostrophe"],
                    ":": ["shift", "semicolon"], "_": ["shift", "minus"],
+                   "&": ["shift", "7"],
+                   "=": ["equal"],
                    "/": ["slash"], ">": ["shift", "dot"], "\n": ["ret"],
                    ";": ["semicolon"], "$": ["shift", "4"], "?": ["shift", "slash"], "\t": ["tab"]}
         for char in command + "\n":
-            self.send_key(*special.get(char, [char]))
+            self.send_key(*special.get(char, ["shift", char.lower()] if char.isupper() else [char]))
             time.sleep(0.09)
 
     def close(self):
@@ -135,9 +137,13 @@ def mouse_records(text):
     return [tuple(map(int, match)) for match in MOUSE_RECORD.findall(text)]
 
 
-def test_text_cursor(qmp, process, serial, output, prompt_row=2):
+def test_text_cursor(qmp, process, serial, output):
     """Check the visible GOP caret while the shell waits, types and erases."""
     path = output / "cursor.ppm"
+    # Start at a known row regardless of how many boot status lines were printed.
+    start = len(read_serial(serial))
+    qmp.type_command("clear")
+    wait_for(process, serial, lambda text: "$ " in text[start:], 5, "prompt after clear")
 
     def screenshot():
         # The serial prompt is written before the shell enters its input wait.
@@ -153,7 +159,7 @@ def test_text_cursor(qmp, process, serial, output, prompt_row=2):
 
     def expect_caret(screen, column):
         width, height, pixels = screen
-        x, y = column * 8, (prompt_row + 1) * 8 - 2
+        x, y = column * 8, 6
         if x + 8 > width or y + 2 > height:
             raise RuntimeError("framebuffer too small for shell cursor check")
         for row in range(y, y + 2):
@@ -431,7 +437,7 @@ def test_stage1(qmp, process, serial, timeout, output):
         raise RuntimeError("edited or moved file lost after reboot")
     if "STAGE=restored" not in command("env").splitlines():
         raise RuntimeError("persistent /etc/profile was not applied")
-    if any(name.startswith(".ag") for name in command("ls /root").split()):
+    if any(name.startswith(".ag") for name in command("ls -a /root").split()):
         raise RuntimeError("temporary file left behind")
     print("PASS: native commands, error paths, editor pixels, save/discard and SATA reboot with configuration")
 
@@ -892,8 +898,7 @@ def test_boot(args, memory):
                 (output / "usb-topology.txt").write_text(topology)
                 qmp.call("screendump", {"filename": str(output / "boot.ppm")})
                 if not args.boot_only:
-                    # Two input lines, one motd line and optionally the Linux init line.
-                    test_text_cursor(qmp, process, serial, output, 4 if args.linux_elf else 3)
+                    test_text_cursor(qmp, process, serial, output)
                 expected = 0 if args.ps2 else 1
                 if f"Native USB keyboards at startup: {expected}" not in read_serial(serial):
                     raise RuntimeError("startup native USB count does not match attached devices")

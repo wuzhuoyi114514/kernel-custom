@@ -9,7 +9,11 @@
 #define VFS_TYPE_DIR  2
 #define VFS_TYPE_CHAR 3
 
+#ifdef AG_NATIVE64
+#define VFS_NAME_MAX 127
+#else
 #define VFS_NAME_MAX 31
+#endif
 
 struct vfs_filesystem;
 

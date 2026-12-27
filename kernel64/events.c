@@ -2,6 +2,7 @@
 #include "linux64.h"
 #include <keyboard.h>
 #include <usb.h>
+#include <net.h>
 
 #define IN 1u
 #define OUT 4u
@@ -48,8 +49,14 @@ void forget_watches(struct file *f) {
 static struct file *get_file(struct process *p, unsigned fd) {
     return fd < MAX_FD ? p->files[fd] : NULL;
 }
-static unsigned ready(struct file *f) {
+static unsigned ready(struct task *t, struct file *f) {
+    struct process *p = t ? t->proc : NULL;
     if (!f) return INVALID;
+    if (f->kind == TIMERFD || f->kind == SIGNALFD) return source_ready(t, f) ? IN : 0;
+    if (f->kind == EVENTFD) return (f->counter ? IN : 0) | (f->counter < UINT64_MAX - 1 ? OUT : 0);
+    if (f->kind == INET) return net_ready(f->socket);
+    if (f->kind == LOCAL) return local_ready(f->local);
+    if (f->kind == PTY_MASTER || f->kind == PTY_SLAVE) return pty_ready(f);
     if (f->pipe) {
         struct pipe_buf *q = f->pipe;
         if ((f->flags & 3) == O_RDONLY) return (q->size ? IN : 0) | (!q->writers ? HUP : 0);
@@ -57,25 +64,27 @@ static unsigned ready(struct file *f) {
     }
     if (f->kind == TTY) {
         usb_poll();
-        return OUT | (keyboard_pending() ? IN : 0);
+        if (display_active()) return OUT | (display_readable(f) ? IN : 0);
+        return OUT | (keyboard_pending() || (p && p->tty_pending) ? IN : 0);
     }
     if (f->kind == EPOLL) {
         for (struct watch *w = f->watches; w; w = w->next)
-            if (!w->disabled && (ready(w->file) & (w->ev.events | ERR | HUP) & ~w->seen)) return IN;
+            if (!w->disabled && (ready(t, w->file) & (w->ev.events | ERR | HUP) & ~w->seen)) return IN;
         return 0;
     }
     return IN | OUT;
 }
 void file_changed(struct file *f) {
     for (struct watch *w = f->observed; w; w = w->link)
-        w->seen &= ready(f);
+        w->seen &= ready(NULL, f);
     wake(WAIT_EVENT, NULL);
 }
 static int control(struct task *t, struct file *ep, int op, int fd, uintptr_t arg) {
     struct file *f = get_file(t->proc, fd);
     if (!ep || !f) return -EBADF;
     if (ep->kind != EPOLL || ep == f || op < 1 || op > 3) return -EINVAL;
-    if (f->kind != PIPE && f->kind != TTY) return -1;
+    if (f->kind != PIPE && f->kind != TTY && f->kind != PTY_MASTER && f->kind != PTY_SLAVE && f->kind != LOCAL && f->kind != INET &&
+        f->kind != EVENTFD && f->kind != TIMERFD && f->kind != SIGNALFD) return -EPERM;
     struct watch *w = ep->watches;
     while (w && (w->file != f || w->fd != fd))
         w = w->next;
@@ -112,7 +121,7 @@ static int scan_epoll(struct task *t, struct file *ep, uintptr_t ptr, int max) {
     struct watch *last = NULL;
     for (struct watch *w = ep->watches; w && count < max; w = w->next) {
         if (w->disabled) continue;
-        unsigned mask = ready(w->file) & (w->ev.events | HUP | ERR);
+        unsigned mask = ready(t, w->file) & (w->ev.events | HUP | ERR);
         struct ep_event e = {mask & ~w->seen, w->ev.data};
         if (w->ev.events & EDGE) w->seen = mask;
         if (!e.events) continue;
@@ -139,7 +148,7 @@ static int scan_poll(struct task *t, uintptr_t ptr, unsigned n) {
     for (unsigned i = 0; i < n; i++) {
         int fd = fds[i].fd;
         fds[i].revents =
-            fd < 0 ? 0 : ready(get_file(t->proc, fd)) & (fds[i].events | HUP | ERR | INVALID);
+            fd < 0 ? 0 : ready(t, get_file(t->proc, fd)) & (fds[i].events | HUP | ERR | INVALID);
         if (fds[i].revents) count++;
     }
     return count;
@@ -157,7 +166,7 @@ static int scan_select(struct task *t, unsigned n, bool expired) {
         for (unsigned fd = 0; fd < n; fd++) {
             uint64_t bit = 1UL << (fd % 64);
             if (!(((uint64_t *)set[k])[fd / 64] & bit)) continue;
-            unsigned flags = ready(get_file(t->proc, fd));
+            unsigned flags = ready(t, get_file(t->proc, fd));
             if (flags & INVALID) return -EBADF;
             if (flags & masks[k]) {
                 result[k][fd / 64] |= bit;

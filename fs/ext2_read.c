@@ -35,8 +35,18 @@ int ext2_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buf
             uint32_t table = inode.i_block[12];
             if (index >= count) {
                 index -= count;
-                if (index / count >= count) { kfree(temp_block); return -1; }
                 table = inode.i_block[13];
+                /* Large read-only libraries (e.g. LLVM) use triple indirection.
+                 * The writer still rejects mutations of these inodes. */
+                if (index / count >= count) {
+                    index -= count * count;
+                    table = inode.i_block[14];
+                    if (table) {
+                        read_fs_block(table, temp_block);
+                        table = ((uint32_t *)temp_block)[index / (count * count)];
+                    }
+                    index %= count * count;
+                }
                 if (table) {
                     read_fs_block(table, temp_block);
                     table = ((uint32_t *)temp_block)[index / count];

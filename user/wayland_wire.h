@@ -12,8 +12,8 @@
 static const struct sockaddr_un display_addr = {AF_UNIX, "/tmp/wayland-compositor-0"};
 #ifdef __x86_64__
 #include "seat_keys.h"
-static const char *const globals[] = {"wl_compositor", "wl_shm", "xdg_wm_base", "wl_seat"};
-enum { COMPOSITOR, SHM, WM_BASE, SEAT, GLOBAL_COUNT };
+static const char *const globals[] = {"wl_compositor", "wl_shm", "xdg_wm_base", "wl_seat", "wl_output"};
+enum { COMPOSITOR, SHM, WM_BASE, SEAT, OUTPUT, GLOBAL_COUNT };
 #else
 static const char *const globals[] = {"wl_compositor", "wl_shm", "xdg_wm_base"};
 enum { COMPOSITOR, SHM, WM_BASE, GLOBAL_COUNT };

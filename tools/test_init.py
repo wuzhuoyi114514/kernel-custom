@@ -107,6 +107,9 @@ def exercise(arch):
         try:
             boot=g.until()
             check('AkaOS init started as PID 1' in boot,boot)
+            check(re.search(r'Welcome to AkaOS 0\.1 (?:i386|x86_64)!\n',boot),boot)
+            check('[  OK  ] Reached target Basic System.' in boot,boot)
+            check(re.search(r'AkaOS boot completed in \d+\.\d{3}s\.\n',boot),boot)
             check('boot-hook' in g.command('cat /tmp/init-boot'),'sysinit hook')
             check(f'AkaOS 0.1 {"i386" if arch==32 else "x86_64"}' in g.command('uname -a'),'uname')
             status=g.status('/bin/sh')
@@ -136,6 +139,10 @@ def exercise(arch):
             g.command('initctl start flap')
             status=g.status('flap 0 backoff')
             check(re.search(r'flap 0 backoff [1-9]\d* 127',status),status)
+            # Stop the failing loop; its exponential backoff is verified, and
+            # continued respawn logs would drown the serial console checks.
+            g.command('initctl stop flap')
+            g.status('flap 0 stopped')
             # Invalid reload retains the running console and the old services.
             g.command('echo invalid > /etc/inittab')
             g.command('initctl reload')

@@ -1,6 +1,6 @@
 /* Callers serialize mutations (syscall gate on i386, kernel lock on x86-64).
  * Scratch blocks stay outside the 4 KiB task stack. The mount check requires
- * 1 KiB blocks, 128 byte inodes and a single block of group descriptors. */
+ * 1 KiB blocks, 128 byte inodes and a bounded group descriptor table. */
 #include "ext2.h"
 #include "fs_runtime.h"
 #include "rtc.h"
@@ -26,7 +26,8 @@ static void put_inode(uint32_t ino, const inode_t *inode) {
 }
 
 static void put_counts(void) {
-    write_fs_block(2, (const uint8_t *)fs_gdt);
+    for (unsigned i = 0; i < ext2_gdt_blocks(g_sb); i++)
+        write_fs_block(2 + i, (const uint8_t *)fs_gdt + i * BLOCK);
     write_fs_block(1, (const uint8_t *)g_sb);
 }
 
@@ -79,20 +80,55 @@ static void release(uint32_t id, bool inode) {
     }
 }
 
-static void free_data(inode_t *inode) {
+/* Prune direct and indirect blocks, retaining sparse holes. Zero the unused
+ * tail of a partial block so a later extension cannot expose truncated bytes. */
+static uint32_t trim_block(inode_t *inode, uint32_t id, unsigned index, unsigned size) {
+    if (!id) return 0;
+    if (index * BLOCK >= size) {
+        release(id, false);
+        inode->i_blocks -= 2;
+        return 0;
+    }
+    if (index == size / BLOCK && size % BLOCK) {
+        static uint8_t block[BLOCK];
+        read_fs_block(id, block);
+        memset(block + size % BLOCK, 0, BLOCK - size % BLOCK);
+        write_fs_block(id, block);
+    }
+    return id;
+}
+static void trim_data(inode_t *inode, unsigned size) {
     static uint32_t top[PTRS], leaf[PTRS];
-    for (unsigned i = 0; i < 12; i++) release(inode->i_block[i], false);
+    for (unsigned i = 0; i < 12; i++)
+        inode->i_block[i] = trim_block(inode, inode->i_block[i], i, size);
+    bool any = false;
     if (inode->i_block[13]) read_fs_block(inode->i_block[13], (uint8_t *)top);
     for (int i = -1; i < (inode->i_block[13] ? (int)PTRS : 0); i++) {
         uint32_t table = i < 0 ? inode->i_block[12] : top[i];
         if (!table) continue;
         read_fs_block(table, (uint8_t *)leaf);
-        for (unsigned j = 0; j < PTRS; j++) release(leaf[j], false);
-        release(table, false);
+        bool keep = false;
+        for (unsigned j = 0; j < PTRS; j++) {
+            leaf[j] = trim_block(inode, leaf[j], 12 + (i + 1) * PTRS + j, size);
+            if (leaf[j]) keep = true;
+        }
+        if (keep) {
+            write_fs_block(table, (uint8_t *)leaf);
+            if (i >= 0) any = true;
+        } else {
+            release(table, false);
+            inode->i_blocks -= 2;
+            if (i < 0) inode->i_block[12] = 0;
+            else top[i] = 0;
+        }
     }
-    release(inode->i_block[13], false);
-    memset(inode->i_block, 0, sizeof(inode->i_block));
-    inode->i_size = inode->i_blocks = 0;
+    if (any) write_fs_block(inode->i_block[13], (uint8_t *)top);
+    else if (inode->i_block[13]) {
+        release(inode->i_block[13], false);
+        inode->i_blocks -= 2;
+        inode->i_block[13] = 0;
+    }
+    inode->i_size = size;
 }
 
 static bool mutable(const inode_t *inode) {
@@ -106,7 +142,8 @@ bool ext2_owner(uint32_t ino, uint16_t uid, uint16_t gid, unsigned mode) {
     if (!mutable(&inode)) return false;
     inode.i_uid = uid;
     inode.i_gid = gid;
-    inode.i_mode = KIND(inode) | (mode & 0777);
+    inode.i_mode = KIND(inode) | (mode & 07777);
+    inode.i_ctime = rtc_get_epoch();
     put_inode(ino, &inode);
     return true;
 }
@@ -115,21 +152,27 @@ bool ext2_chmod(uint32_t ino, unsigned mode) {
     inode_t inode;
     read_inode(ino, g_sb, fs_gdt, &inode);
     if (!mutable(&inode)) return false;
-    inode.i_mode = KIND(inode) | (mode & 0777);
+    inode.i_mode = KIND(inode) | (mode & 07777);
     inode.i_ctime = rtc_get_epoch();
     put_inode(ino, &inode);
     return true;
 }
 
-bool ext2_truncate(uint32_t ino) {
+bool ext2_resize(uint32_t ino, uint32_t size) {
     inode_t inode;
     read_inode(ino, g_sb, fs_gdt, &inode);
     if (KIND(inode) != EXT2_S_IFREG || !mutable(&inode)) return false;
-    free_data(&inode);
+    if (size > MAX_BLOCKS * BLOCK) return false;
+    if (size < inode.i_size || !size) trim_data(&inode, size);
+    else inode.i_size = size;
     inode.i_ctime = inode.i_mtime = rtc_get_epoch();
     put_inode(ino, &inode);
     put_counts();
     return true;
+}
+
+bool ext2_truncate(uint32_t ino) {
+    return ext2_resize(ino, 0);
 }
 
 bool ext2_touch(uint32_t ino) {
@@ -137,6 +180,17 @@ bool ext2_touch(uint32_t ino) {
     read_inode(ino, g_sb, fs_gdt, &inode);
     if (!mutable(&inode)) return false;
     inode.i_ctime = inode.i_mtime = inode.i_atime = rtc_get_epoch();
+    put_inode(ino, &inode);
+    return true;
+}
+
+bool ext2_utime(unsigned ino, unsigned atime, unsigned mtime) {
+    inode_t inode;
+    read_inode(ino, g_sb, fs_gdt, &inode);
+    if (!mutable(&inode)) return false;
+    inode.i_atime = atime;
+    inode.i_mtime = mtime;
+    inode.i_ctime = rtc_get_epoch();
     put_inode(ino, &inode);
     return true;
 }
@@ -314,7 +368,7 @@ static uint32_t create(uint32_t parent, const char *name, bool directory) {
     node.i_atime = node.i_ctime = node.i_mtime = rtc_get_epoch();
     if ((directory && (!insert(&node, ino, ".", true) || !insert(&node, parent, "..", true))) ||
         !insert(&dir, ino, name, directory)) {
-        free_data(&node);
+        trim_data(&node, 0);
         release(ino, true);
         return 0;
     }
@@ -347,7 +401,7 @@ static void drop_link(uint32_t ino, inode_t *node, uint32_t now) {
         fs_gdt[(ino - 1) / g_sb->s_inodes_per_group].bg_used_dirs_count--;
     } else node->i_links_count--;
     if (!node->i_links_count) {
-        free_data(node);
+        trim_data(node, 0);
         node->i_dtime = now ? now : 1;
         release(ino, true);
     }

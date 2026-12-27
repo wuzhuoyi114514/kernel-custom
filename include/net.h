@@ -31,5 +31,9 @@ int net_send(struct net_socket *s, const void *data, unsigned len, const struct 
 int net_recv(struct net_socket *s, void *data, unsigned len, struct endpoint *from, int flags);
 int net_shutdown(struct net_socket *s, int how);
 int net_error(struct net_socket *s);
+int net_type(const struct net_socket *s);
+void net_set_reuse(struct net_socket *s, bool reuse);
+bool net_reuse(const struct net_socket *s);
+unsigned net_ready(const struct net_socket *s);
 
 #endif

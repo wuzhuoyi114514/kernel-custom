@@ -247,12 +247,66 @@ static void test_ps2_mouse_packets(void) {
     assert(input_head == input_tail);
 }
 
+#ifdef AG_NATIVE64
+#include "input64.h"
+#include <linux/input-event-codes.h>
+uint64_t ticks;
+
+static void expect_event(unsigned type, unsigned code, int value) {
+    struct aka_input_frame frame;
+    assert(input_pending());
+    input_pop(&frame);
+    assert(frame.count == 2 && frame.events[0].type == type);
+    assert(frame.events[0].code == code && frame.events[0].value == value);
+    assert(frame.events[1].type == EV_SYN && frame.events[1].code == SYN_REPORT);
+}
+
+static void test_grab(void) {
+    irq_key(0x9e, 0); /* release the last key in test_ps2_mouse_packets */
+    key(0x2a);
+    input_grab(true);
+    key(0xaa);
+    irq_key(0xe0, 0); irq_key(0x5b, 0);
+    key(0xe0); key(0x5b);
+    irq_key(0xe0, 0); irq_key(0xdb, 0);
+    key(0x1e); key(0x1e); key(0x9e);
+    key(0xe0); key(0xdb);
+    expect_event(EV_KEY, KEY_LEFTMETA, 1);
+    expect_event(EV_KEY, KEY_A, 1);
+    expect_event(EV_KEY, KEY_A, 2);
+    expect_event(EV_KEY, KEY_A, 0);
+    expect_event(EV_KEY, KEY_LEFTMETA, 0);
+    packet(0x09, 0, 0);
+    packet(0x08, 0, 0);
+    expect_event(EV_KEY, BTN_LEFT, 1);
+    expect_event(EV_KEY, BTN_LEFT, 0);
+    struct mouse_event event;
+    assert(!input_pending() && !keyboard_buffer_pop() && mouse_event_pop(&event) == -1);
+
+    key(0x1d);
+    for (int i = 0; i < 256; i++) mouse_feed_event(1, 0, 0);
+    expect_event(EV_SYN, SYN_DROPPED, 0);
+    expect_event(EV_KEY, KEY_LEFTCTRL, 1);
+    assert(!input_pending());
+    key(0x1e);
+    input_grab(false);
+    key(0x1e); key(0x9e); key(0x9d);
+    assert(!input_pending() && !keyboard_buffer_pop());
+    tap(0x1e); expect_char('a');
+    puts("Native exclusive input, overflow recovery and console restore passed");
+}
+#endif
+
 int main(void) {
     test_initialization();
     test_keyboard_diagnostics();
     test_locks_and_keypad();
     test_keyboard_irq_isolation();
     test_ps2_mouse_packets();
+#ifdef AG_NATIVE64
+    test_grab();
+#else
     puts("Keyboard and PS/2 mouse tests passed");
+#endif
     return 0;
 }

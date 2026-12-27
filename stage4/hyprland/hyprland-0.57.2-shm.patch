@@ -1,0 +1,236 @@
+--- a/src/render/OpenGL.hpp
++++ b/src/render/OpenGL.hpp
+@@ -337,7 +337,7 @@
+         GLuint                  m_currentProgram;
+ 
+         void                    initDRMFormats();
+-        void                    initEGL(bool gbm);
++        void                    initEGL(bool gbm, bool surfaceless = false);
+         EGLDeviceEXT            eglDeviceFromDRMFD(int drmFD);
+ 
+         // for the final shader
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -157,7 +157,7 @@
+     return ctx.m_data.pMonitor && ctx.m_data.pMonitor->needsUnmodifiedCopy() && ctx.m_data.currentFB->getMirrorTexture() ? SH_FEAT_MIRROR : 0;
+ }
+ 
+-void CHyprOpenGLImpl::initEGL(bool gbm) {
++void CHyprOpenGLImpl::initEGL(bool gbm, bool surfaceless) {
+     std::vector<EGLint> attrs;
+     if (m_exts.KHR_display_reference) {
+         attrs.push_back(EGL_TRACK_REFERENCES_KHR);
+@@ -166,7 +166,10 @@
+ 
+     attrs.push_back(EGL_NONE);
+ 
+-    m_eglDisplay = m_proc.eglGetPlatformDisplayEXT(gbm ? EGL_PLATFORM_GBM_KHR : EGL_PLATFORM_DEVICE_EXT, gbm ? m_gbmDevice : m_eglDevice, attrs.data());
++    if (surfaceless)
++        m_eglDisplay = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
++    else
++        m_eglDisplay = m_proc.eglGetPlatformDisplayEXT(gbm ? EGL_PLATFORM_GBM_KHR : EGL_PLATFORM_DEVICE_EXT, gbm ? m_gbmDevice : m_eglDevice, attrs.data());
+     if (m_eglDisplay == EGL_NO_DISPLAY)
+         RASSERT(false, "EGL: failed to create a platform display");
+ 
+@@ -338,7 +341,13 @@
+     RASSERT(eglBindAPI(EGL_OPENGL_ES_API) != EGL_FALSE, "Couldn't bind to EGL's opengl ES API. This means your gpu driver f'd up. This is not a hyprland issue.");
+ 
+     bool success = false;
+-    if (EGLEXTENSIONS.contains("EXT_platform_device") || !m_proc.eglQueryDevicesEXT || !m_proc.eglQueryDeviceStringEXT) {
++    if (m_drmFD < 0 && Env::envEnabled("AQ_STAGE4_SHM")) {
++        LOG(Log::DEBUG, "EGL: using surfaceless EGL for the shared-memory output");
++        initEGL(false, true);
++        success = true;
++    }
++
++    if (!success && (EGLEXTENSIONS.contains("EXT_platform_device") || !m_proc.eglQueryDevicesEXT || !m_proc.eglQueryDeviceStringEXT)) {
+         m_eglDevice = eglDeviceFromDRMFD(m_drmFD);
+ 
+         if (m_eglDevice != EGL_NO_DEVICE_EXT) {
+--- a/src/render/gl/GLRenderbuffer.hpp
++++ b/src/render/gl/GLRenderbuffer.hpp
+@@ -12,6 +12,7 @@
+ 
+         void bind() override;
+         void unbind() override;
++        bool copyToShm();
+ 
+       private:
+         void*  m_image = nullptr;
+--- a/src/render/gl/GLRenderbuffer.cpp
++++ b/src/render/gl/GLRenderbuffer.cpp
+@@ -10,6 +10,8 @@
+ #include <hyprutils/signal/Signal.hpp>
+ 
+ #include <dlfcn.h>
++#include <drm_fourcc.h>
++#include <utility>
+ 
+ using namespace Render::GL;
+ 
+@@ -33,6 +35,20 @@
+     g_pHyprOpenGL->makeEGLCurrent();
+     CFramebufferBindingGuard bindings{g_pHyprOpenGL};
+     auto                     dma = buffer->dmabuf();
++
++    if (!dma.success) {
++        const auto shm = buffer->shm();
++        if (!shm.success || (shm.format != DRM_FORMAT_XRGB8888 && shm.format != DRM_FORMAT_ARGB8888))
++            return;
++
++        m_framebuffer = makeShared<CGLFramebuffer>("Shared-memory output");
++        if (!m_framebuffer->alloc(buffer->size.x, buffer->size.y, DRM_FORMAT_ABGR8888))
++            return;
++        m_framebuffer->m_drmFormat = shm.format;
++        m_listeners.destroyBuffer = buffer->events.destroy.listen([this] { g_pHyprRenderer->onRenderbufferDestroy(this); });
++        m_good = true;
++        return;
++    }
+ 
+     m_image = g_pHyprOpenGL->createEGLImage(dma);
+     if (m_image == EGL_NO_IMAGE_KHR) {
+@@ -63,6 +79,52 @@
+     m_good = true;
+ }
+ 
++bool CGLRenderbuffer::copyToShm() {
++    const auto buffer = m_hlBuffer.lock();
++    if (!buffer)
++        return false;
++    const auto shm = buffer->shm();
++    if (!shm.success)
++        return true;
++
++    const auto width = static_cast<int>(m_framebuffer->m_size.x);
++    const auto height = static_cast<int>(m_framebuffer->m_size.y);
++    if (width <= 0 || height <= 0 || shm.size != m_framebuffer->m_size ||
++        shm.stride <= 0 || shm.stride % 4 != 0 || shm.stride / 4 < width)
++        return false;
++
++    auto [data, format, length] = buffer->beginDataPtr(0);
++    const auto stride = static_cast<size_t>(shm.stride);
++    if (!data)
++        return false;
++    if (format != shm.format || length / stride < static_cast<size_t>(height)) {
++        buffer->endDataPtr();
++        return false;
++    }
++
++    g_pHyprOpenGL->makeEGLCurrent();
++    CFramebufferBindingGuard bindings{g_pHyprOpenGL};
++    g_pHyprOpenGL->bindFramebuffer(GL_READ_FRAMEBUFFER, GLFB(m_framebuffer)->getFBID());
++
++    GLint rowLength = 0;
++    glGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
++    glPixelStorei(GL_PACK_ROW_LENGTH, shm.stride / 4);
++    // The compositor's output projection places the top row at GL y=0.
++    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, data);
++    const auto error = glGetError();
++    glPixelStorei(GL_PACK_ROW_LENGTH, rowLength);
++
++    if (error == GL_NO_ERROR) {
++        for (int y = 0; y < height; ++y) {
++            auto* row = data + static_cast<size_t>(y) * stride;
++            for (int x = 0; x < width; ++x)
++                std::swap(row[x * 4], row[x * 4 + 2]);
++        }
++    }
++    buffer->endDataPtr();
++    return error == GL_NO_ERROR;
++}
++
+ void CGLRenderbuffer::bind() {
+     g_pHyprOpenGL->makeEGLCurrent();
+     m_framebuffer->bind();
+--- a/src/render/GLRenderer.cpp
++++ b/src/render/GLRenderer.cpp
+@@ -25,6 +25,7 @@
+ #include "Renderer.hpp"
+ #include "./gl/GLElementRenderer.hpp"
+ #include "./gl/GLFramebuffer.hpp"
++#include "./gl/GLRenderbuffer.hpp"
+ #include "./gl/GLTexture.hpp"
+ #include "./gl/blur/Factory.hpp"
+ #include "./gl/blur/Provider.hpp"
+@@ -135,8 +136,14 @@
+         .finalDamage = m_context.m_data.damage,
+     };
+ 
+-    if (mode == RENDER_MODE_NORMAL)
++    if (mode == RENDER_MODE_NORMAL) {
++        if (m_context.m_currentBuffer->shm().success &&
++            !static_cast<CGLRenderbuffer&>(*m_context.m_currentRenderbuffer).copyToShm()) {
++            LOG(Log::ERR, "Failed to copy the rendered frame to shared memory");
++            return {};
++        }
+         PMONITOR->m_output->state->setBuffer(m_context.m_currentBuffer);
++    }
+ 
+     // All draws use the same EGL context, so this submission also covers earlier
+     // snapshots and aborted draws. Detach their locks before resetting the session.
+--- a/src/devices/IKeyboard.cpp
++++ b/src/devices/IKeyboard.cpp
+@@ -4,9 +4,13 @@
+ #include "../managers/input/InputManager.hpp"
+ #include "../managers/SeatManager.hpp"
+ #include "../helpers/MiscFunctions.hpp"
++#include "../helpers/env/Env.hpp"
+ #include "../errorOverlay/Overlay.hpp"
+ #include "../keybinds/Key.hpp"
+ #include <sys/mman.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <cerrno>
+ #include <aquamarine/input/Input.hpp>
+ #include <hyprutils/string/VarList.hpp>
+ #include <cstring>
+@@ -163,6 +167,38 @@
+     auto cKeymapV1Str   = xkb_keymap_get_as_string(m_xkbKeymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+     m_xkbKeymapV1String = cKeymapV1Str;
+     free(cKeymapV1Str); // NOLINT(cppcoreguidelines-no-malloc,-warnings-as-errors)
++
++#ifdef __linux__
++    if (Env::envEnabled("AQ_STAGE4_SHM")) {
++        // Stage4 has no /dev/shm. Give clients immutable anonymous files.
++        auto makeKeymap = [](const std::string& text) -> CFileDescriptor {
++            CFileDescriptor fd{memfd_create("hyprland-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING)};
++            if (!fd.isValid())
++                return {};
++            for (size_t offset = 0; offset < text.size() + 1;) {
++                const auto count = pwrite(fd.get(), text.c_str() + offset, text.size() + 1 - offset, offset);
++                if (count < 0 && errno == EINTR)
++                    continue;
++                if (count <= 0)
++                    return {};
++                offset += count;
++            }
++            if (fcntl(fd.get(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0)
++                return {};
++            return fd;
++        };
++
++        auto keymap = makeKeymap(m_xkbKeymapString);
++        auto keymapV1 = makeKeymap(m_xkbKeymapV1String);
++        if (!keymap.isValid() || !keymapV1.isValid()) {
++            LOG(Log::ERR, "IKeyboard: failed to prepare sealed Stage4 keymaps");
++            return;
++        }
++        m_xkbKeymapFD = std::move(keymap);
++        m_xkbKeymapV1FD = std::move(keymapV1);
++        return;
++    }
++#endif
+ 
+     CFileDescriptor rw, ro, rwV1, roV1;
+     if (!allocateSHMFilePair(m_xkbKeymapString.length() + 1, rw, ro))
+--- a/src/protocols/core/Seat.cpp
++++ b/src/protocols/core/Seat.cpp
+@@ -376,7 +376,7 @@
+     Hyprutils::OS::CFileDescriptor& fd     = keyboard->m_xkbKeymapV1FD;
+     uint32_t                        size   = keyboard->m_xkbKeymapV1String.length() + 1;
+ 
+-    if (keymap == m_lastKeymap)
++    if (!fd.isValid() || keymap == m_lastKeymap)
+         return;
+ 
+     m_lastKeymap = keymap;

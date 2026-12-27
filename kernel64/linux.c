@@ -122,12 +122,50 @@ static long limits(struct task *t, unsigned resource, uintptr_t set, uintptr_t g
     if (set) return -1;
     return get ? copyout(t, get, value, sizeof(value)) : 0;
 }
+/* Credentials belong to the process. The kernel lock publishes a complete
+ * change to every thread before another syscall can observe it. */
+static long set_ids(struct process *p, unsigned op, unsigned a, unsigned b, unsigned c) {
+    bool user = op == LX_setuid || op == LX_setreuid || op == LX_setresuid;
+    unsigned *real = user ? &p->ruid : &p->rgid;
+    unsigned *effective = user ? &p->uid : &p->gid;
+    unsigned *saved = user ? &p->suid : &p->sgid;
+    unsigned nr = *real, ne = *effective, ns = *saved;
+    bool root = !p->uid;
+    if (op == LX_setuid || op == LX_setgid) {
+        if (a > 65534) return -EINVAL;
+        if (root) nr = ne = ns = a;
+        else {
+            if (a != nr && a != ns) return -EPERM;
+            ne = a;
+        }
+    } else {
+        bool res = op == LX_setresuid || op == LX_setresgid;
+        if ((a != ~0u && a > 65534) || (b != ~0u && b > 65534) ||
+            (res && c != ~0u && c > 65534)) return -EINVAL;
+        if (!root) {
+            if (a != ~0u && a != nr && a != ne && (!res || a != ns)) return -EPERM;
+            if (b != ~0u && b != nr && b != ne && b != ns) return -EPERM;
+            if (res && c != ~0u && c != nr && c != ne && c != ns) return -EPERM;
+        }
+        if (a != ~0u) nr = a;
+        if (b != ~0u) ne = b;
+        if (res) {
+            if (c != ~0u) ns = c;
+        } else if (a != ~0u || (b != ~0u && b != *real)) ns = ne;
+    }
+    if (user && p->parent == 1 && !p->login_session) p->login_session = p->pid;
+    *real = nr;
+    *effective = ne;
+    *saved = ns;
+    return 0;
+}
 long linux_call(struct task *t) {
     const struct frame *r = &t->regs;
     struct process *p = t->proc;
     uintptr_t a = r->rdi, b = r->rsi, c = r->rdx;
     switch (r->rax) {
     case LX_mmap:
+    case LX_msync:
     case LX_mprotect:
     case LX_munmap:
     case LX_brk:
@@ -140,28 +178,50 @@ long linux_call(struct task *t) {
     case LX_gettid:
         return t->tid;
     case LX_setuid:
-    case LX_setgid: {
-        unsigned *id = r->rax == LX_setuid ? &p->uid : &p->gid;
-        if ((unsigned)a > 65534) return -EINVAL;
-        if (p->uid && *id != (unsigned)a) return -1;
-        if (p->threads != 1) return -EBUSY;
-        if (r->rax == LX_setuid && p->parent == 1 && !p->login_session) p->login_session = p->pid;
-        *id = a;
-        return 0;
-    }
+    case LX_setgid:
+    case LX_setreuid:
+    case LX_setregid:
+    case LX_setresuid:
+    case LX_setresgid:
+        return set_ids(p, r->rax, a, b, c);
     case LX_getuid:
+        return p->ruid;
     case LX_geteuid:
         return p->uid;
     case LX_getgid:
+        return p->rgid;
     case LX_getegid:
         return p->gid;
-    case LX_getgroups:
+    case LX_getgroups: {
+        int count = (int)a;
+        if (count < 0 || (count && (unsigned)count < p->ngroups)) return -EINVAL;
+        if (count && p->ngroups && copyout(t, b, p->groups, p->ngroups * sizeof(unsigned)))
+            return -EFAULT;
+        return p->ngroups;
+    }
+    case LX_setgroups: {
+        if (p->uid) return -EPERM;
+        if (a > MAX_GROUPS) return -EINVAL;
+        unsigned groups[MAX_GROUPS];
+        if (a) {
+            if (!user_range(p->mm, b, a * sizeof(unsigned), false)) return -EFAULT;
+            memcpy(groups, (void *)b, a * sizeof(unsigned));
+            for (unsigned i = 0; i < a; i++)
+                if (groups[i] > 65534) return -EINVAL;
+            memcpy(p->groups, groups, a * sizeof(unsigned));
+        }
+        p->ngroups = a;
         return 0;
-    case LX_getresuid:
+    }
+    case LX_getresuid: {
+        unsigned ids[] = {p->ruid, p->uid, p->suid};
+        return copyout(t, a, &ids[0], 4) || copyout(t, b, &ids[1], 4) ||
+               copyout(t, c, &ids[2], 4) ? -EFAULT : 0;
+    }
     case LX_getresgid: {
-        unsigned id = r->rax == LX_getresuid ? p->uid : p->gid;
-        if (copyout(t, a, &id, 4) || copyout(t, b, &id, 4) || copyout(t, c, &id, 4)) return -EFAULT;
-        return 0;
+        unsigned ids[] = {p->rgid, p->gid, p->sgid};
+        return copyout(t, a, &ids[0], 4) || copyout(t, b, &ids[1], 4) ||
+               copyout(t, c, &ids[2], 4) ? -EFAULT : 0;
     }
     case LX_sched_yield:
         t->slice = 0;
@@ -176,6 +236,19 @@ long linux_call(struct task *t) {
         p->umask = a & 0777;
         return old;
     }
+    case LX_prctl:
+        /* Stage4 shares credentials across threads. This flag is irreversible
+         * for the process and follows its descendants across fork and exec. */
+        if (a == 38) { /* PR_SET_NO_NEW_PRIVS */
+            if (b != 1 || c || r->r10 || r->r8) return -EINVAL;
+            p->no_new_privs = true;
+            return 0;
+        }
+        if (a == 39) { /* PR_GET_NO_NEW_PRIVS */
+            if (b || c || r->r10 || r->r8) return -EINVAL;
+            return p->no_new_privs;
+        }
+        return -EINVAL;
     case LX_arch_prctl:
         if (a == 0x1002 && b < USER_END) {
             t->fs_base = b;
